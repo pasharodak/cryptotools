@@ -1920,6 +1920,42 @@ def save_mode_secrets(
     return result
 
 
+def admin_house_key_mode() -> str | None:
+    """``live`` | ``demo`` when admin Bybit house keys exist, else None.
+
+    Those keys live on user id ``admin`` (shared env / admin.enc), not
+    ``admin__demo``. A demo key there still trades test strategies and must
+    not be labeled Live.
+    """
+    blob = _load_secrets_blob("admin")
+    key = ""
+    secret = ""
+    demo = False
+    if not blob.get("_decrypt_error"):
+        key = str(blob.get("bybit_api_key") or "").strip()
+        secret = str(blob.get("bybit_api_secret") or "").strip()
+        demo = bool(_as_bool(blob.get("bybit_demo_trading")))
+    if not key or not secret:
+        key, secret, demo = _admin_env_credentials()
+    if not key or not secret:
+        return None
+    return "demo" if demo else "live"
+
+
+def _blank_secrets_slot(user_id: str, mode: str) -> dict[str, Any]:
+    return {
+        "user_id": user_id,
+        "mode": mode,
+        "has_secrets": False,
+        "has_bybit_api_key": False,
+        "has_bybit_api_secret": False,
+        "demo_trading": mode == "demo",
+        "profiles": [],
+        "can_trade": False,
+        "trade_block_reason": "API-ключи не заданы",
+    }
+
+
 def dual_secrets_status(user_id: str) -> dict[str, Any]:
     """Live/Demo x Bybit/Binance secrets status for one login user."""
     uid = parent_user_id_of_context(str(user_id))
@@ -1930,6 +1966,19 @@ def dual_secrets_status(user_id: str) -> dict[str, Any]:
         else:
             live = secrets_status(live_context_id(uid, exchange=ex))
         demo = secrets_status(demo_context_id(uid, exchange=ex))
+        # House Bybit keys with demo_trading still sit on id ``admin``.
+        # Show them on the Demo slot; trading context id stays ``admin``.
+        if (
+            uid == "admin"
+            and ex == "bybit"
+            and live.get("has_secrets")
+            and live.get("demo_trading")
+            and not demo.get("has_secrets")
+        ):
+            demo = dict(live)
+            demo["mode"] = "demo"
+            demo["demo_trading"] = True
+            live = _blank_secrets_slot("admin", "live")
         exchanges[ex] = {
             "live": live,
             "demo": demo,
@@ -2378,9 +2427,19 @@ def _systemctl(*args: str) -> subprocess.CompletedProcess[str]:
         )
 
 
+def _tenant_process_bots() -> tuple[str, ...]:
+    """Bots a key-save may start.
+
+    Strategy is the shared signal-engine. Grid is the admin unit only.
+    Finder is retired. Starting those tenant instances on key save opens
+    trades the user is not allowed to have.
+    """
+    return tuple(bot for bot in BOT_NAMES if bot not in ("strategy", "grid", "finder"))
+
+
 def start_tenant_bots(user_id: str) -> dict[str, Any]:
     results: dict[str, Any] = {}
-    for bot in BOT_NAMES:
+    for bot in _tenant_process_bots():
         unit = _unit_name(bot, user_id)
         # Persist across reboot — start alone does not enable the instance.
         en = _systemctl("enable", unit)
@@ -2415,7 +2474,9 @@ def stop_tenant_bots(user_id: str) -> dict[str, Any]:
 
 def restart_tenant_bots(user_id: str) -> dict[str, Any]:
     results: dict[str, Any] = {}
-    for bot in BOT_NAMES:
+    # Strategy/grid/finder are not per-tenant processes. Key save must not
+    # start them (Alexey demo Grid opened BEAM this way).
+    for bot in _tenant_process_bots():
         unit = _unit_name(bot, user_id)
         en = _systemctl("enable", unit)
         cp = _systemctl("restart", unit)

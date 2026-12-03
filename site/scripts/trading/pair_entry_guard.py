@@ -252,7 +252,7 @@ def _trade_db_paths(tenant_id: str | None = None) -> list[Path]:
     return paths
 
 
-_OPEN_BY_BOT: dict[str, Any] = {"at": 0.0, "pairs": {}}
+_OPEN_BY_BOT_CACHE: dict[str, dict[str, Any]] = {}
 _OPEN_BY_BOT_TTL_SEC = 20.0
 
 
@@ -294,14 +294,41 @@ def _all_trade_dbs() -> list[tuple[str, Path]]:
     return found
 
 
-def open_pairs_by_bot() -> dict[str, set[str]]:
-    """Open pairs grouped by the bot that holds them. Cached for a few seconds."""
+def _account_trade_dbs(tenant_id: str) -> list[tuple[str, Path]]:
+    """Trade DBs of one account. Admin is ``user_data/*.sqlite``, not ``tenants/``."""
+    names = {
+        "tradesv3-strategy.sqlite": "strategy",
+        "tradesv3.sqlite": "strategy",
+        "tradesv3-finder.sqlite": "finder",
+        "tradesv3-grid.sqlite": "grid",
+    }
+    root = user_data_dir(tenant_id)
+    found: list[tuple[str, Path]] = []
+    for name, bot in names.items():
+        path = root / name
+        if path.is_file() and path.stat().st_size > 0:
+            found.append((bot, path))
+    return found
+
+
+def open_pairs_by_bot(*, tenant_id: str | None = None) -> dict[str, set[str]]:
+    """Open pairs grouped by the bot that holds them. Cached for a few seconds.
+
+    ``tenant_id=None`` keeps the legacy scan of every account. A concrete id
+    sees only that account, so a grid position on one user does not block
+    strategy entries on another.
+    """
+    key = "*" if tenant_id is None else str(tenant_id)
     now = time.monotonic()
-    cached = _OPEN_BY_BOT.get("pairs")
-    if cached and now - float(_OPEN_BY_BOT.get("at") or 0) < _OPEN_BY_BOT_TTL_SEC:
-        return cached
+    slot = _OPEN_BY_BOT_CACHE.get(key)
+    if slot and now - float(slot.get("at") or 0) < _OPEN_BY_BOT_TTL_SEC:
+        cached = slot.get("pairs")
+        if isinstance(cached, dict):
+            return cached
     grouped: dict[str, set[str]] = {}
-    for db_bot, db in _all_trade_dbs():
+    dbs = _all_trade_dbs() if tenant_id is None else _account_trade_dbs(str(tenant_id))
+    for db_bot, db in dbs:
+        conn: sqlite3.Connection | None = None
         try:
             conn = sqlite3.connect(str(db), timeout=15)
             rows = conn.execute(
@@ -311,22 +338,26 @@ def open_pairs_by_bot() -> dict[str, set[str]]:
                 WHERE is_open = 1 AND pair IS NOT NULL AND pair != ''
                 """
             ).fetchall()
-            conn.close()
         except sqlite3.Error as exc:
             logger.warning("open pairs by bot %s: %s", db, exc)
             continue
+        finally:
+            if conn is not None:
+                conn.close()
         for pair, enter_tag, strategy in rows:
             bot = _trade_bot(db_bot, str(enter_tag or ""), str(strategy or ""))
             grouped.setdefault(bot, set()).add(str(pair).strip())
-    _OPEN_BY_BOT["at"] = now
-    _OPEN_BY_BOT["pairs"] = grouped
+    _OPEN_BY_BOT_CACHE[key] = {"at": now, "pairs": grouped}
     return grouped
 
 
-def pairs_blocked_for(bot: str) -> set[str]:
-    """Pairs another bot already holds. They stay out of this bot's entry search until close."""
+def pairs_blocked_for(bot: str, *, tenant_id: str | None = None) -> set[str]:
+    """Pairs another bot already holds. They stay out of this bot's entry search until close.
+
+    Pass ``tenant_id`` to stay inside one account. Omit it to scan every account.
+    """
     blocked: set[str] = set()
-    for other, pairs in open_pairs_by_bot().items():
+    for other, pairs in open_pairs_by_bot(tenant_id=tenant_id).items():
         if other != bot:
             blocked.update(pairs)
     return blocked

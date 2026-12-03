@@ -168,6 +168,10 @@ def _active_strategy_skip(
         tag_n = te.count_open_trades(user_id, tag=sid)
         if tag_n >= per:
             return f"лимит на стратегию {sid}: {tag_n}/{per}"
+    stake = te._strategy_stake(user_id, panel_sid or sid, te.load_user_config(user_id))
+    cap_reason = te.balance_cap_skip_reason(user_id, stake, test=is_test_panel)
+    if cap_reason:
+        return cap_reason
     if not te.ml_allows(user_id, ev):
         raw = ev.get("ml") if isinstance(ev.get("ml"), dict) else {}
         min_conf = te._ml_min_conf(

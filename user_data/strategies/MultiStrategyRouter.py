@@ -139,6 +139,30 @@ def is_signal_only(config: dict | None = None) -> bool:
     return os.environ.get("CT_SIGNAL_ONLY", "").strip().lower() in ("1", "true", "yes")
 
 
+def _signal_needs_claim(pair: str, strategy_id: str, side: str, current_time: datetime) -> bool:
+    """False when this 5m bucket was already published. Do not refresh the pair claim."""
+    scripts = _ROOT / "scripts"
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    from trading.signal_bus import entry_recently_published  # noqa: WPS433
+
+    return not entry_recently_published(
+        pair=pair,
+        strategy_id=strategy_id,
+        side=side,
+        timestamp=current_time,
+    )
+
+
+def _release_shared_claim(pair: str, side: str) -> None:
+    try:
+        from _pair_guard import release_entry  # noqa: WPS433
+
+        release_entry("strategy", pair, side)
+    except Exception:
+        logger.exception("release shared claim failed %s", pair)
+
+
 def _publish_shared_entry_signal(
     *,
     pair: str,
@@ -150,13 +174,13 @@ def _publish_shared_entry_signal(
     indicators: dict[str, str],
     current_time: datetime,
     ml: dict | None = None,
-) -> None:
+) -> dict:
     scripts = _ROOT / "scripts"
     if str(scripts) not in sys.path:
         sys.path.insert(0, str(scripts))
     from trading.signal_bus import publish_entry_signal  # noqa: WPS433
 
-    publish_entry_signal(
+    return publish_entry_signal(
         pair=pair,
         side=side,
         strategy_id=strategy_id,
@@ -1506,6 +1530,8 @@ class MultiStrategyRouter(IStrategy):
                 cooldown = getattr(inst, "pair_in_cooldown", None)
                 if callable(cooldown) and cooldown(pair, current_time):
                     return False
+            if not _signal_needs_claim(pair, tag or "", side, current_time):
+                return False
             # Claim early (not only read-only busy check) so Finder/Grid lose the
             # race before the signal reaches trade-executor.
             if not claim_entry("strategy", pair, side):
@@ -1566,7 +1592,7 @@ class MultiStrategyRouter(IStrategy):
                 except Exception as exc:
                     logger.warning("signal ml score failed %s %s: %s", tag, pair, exc)
             try:
-                _publish_shared_entry_signal(
+                published = _publish_shared_entry_signal(
                     pair=pair,
                     side=side,
                     strategy_id=tag,
@@ -1577,6 +1603,9 @@ class MultiStrategyRouter(IStrategy):
                     current_time=current_time,
                     ml=ml_payload,
                 )
+                if isinstance(published, dict) and published.get("event") == "entry_signal_deduped":
+                    _release_shared_claim(pair, side)
+                    return False
                 ml_pred = ml_payload.get("predicted") or "?"
                 ml_conf = float(ml_payload.get("confidence_profit") or 0) * 100
                 logger.info(
@@ -1591,6 +1620,7 @@ class MultiStrategyRouter(IStrategy):
                     ml_conf,
                 )
             except Exception as exc:
+                _release_shared_claim(pair, side)
                 logger.warning("signal publish failed %s %s: %s", tag, pair, exc)
             return False
         test_tag = is_test_strategy_tag(tag)

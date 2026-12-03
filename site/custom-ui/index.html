@@ -9,7 +9,7 @@
   <title>CriptoTools — панель управления</title>
   <link rel="icon" type="image/png" href="bitcoin-icon.png?v=20260801" />
   <link rel="apple-touch-icon" href="bitcoin-icon.png?v=20260801" />
-  <link rel="stylesheet" href="styles.css?v=20261113board12" />
+  <link rel="stylesheet" href="styles.css?v=20261202lists2" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script>
     (function () {
@@ -142,6 +142,10 @@
                   <span class="nav-glyph" aria-hidden="true">✎</span>
                   <span class="lbl-full">Отчёт</span>
                 </button>
+                <button id="forecast-btn" class="btn btn-nav nav-dropdown-item" type="button" role="menuitem" title="Прогноз входа и выхода">
+                  <span class="nav-glyph" aria-hidden="true">◷</span>
+                  <span class="lbl-full">Прогноз</span>
+                </button>
               </div>
             </div>
             <div class="nav-dropdown" data-nav-dropdown>
@@ -176,6 +180,10 @@
                 </button>
               </div>
             </div>
+            <button id="screeners-btn" class="btn btn-nav nav-settings-btn" type="button" title="Скринеры">
+              <span class="nav-glyph" aria-hidden="true">⌕</span>
+              <span class="lbl-full">Скринеры</span>
+            </button>
             <button id="settings-btn" class="btn btn-nav nav-settings-btn" type="button" title="Настройки">
               <span class="nav-glyph" aria-hidden="true">⚙</span>
               <span class="lbl-full">Настройки</span>
@@ -296,6 +304,7 @@
             <div id="test-strategy-scan-actions" class="actions test-strategy-scan-actions"></div>
             <div id="test-strategy-risk-panel" class="strategy-risk-bar"></div>
             <div id="test-strategy-time-close-panel" class="strategy-risk-bar"></div>
+            <div id="test-strategy-risk-budget-panel" class="strategy-risk-bar"></div>
             <div class="stats" id="test-strategy-stats"></div>
           </div>
         </div>
@@ -361,12 +370,12 @@
             aria-expanded="false"
             aria-controls="test-strategy-pairs-body"
           >
-            <span class="collapsible-title">Белый список</span>
+            <span class="collapsible-title">Белый и черный списки</span>
             <span class="collapsible-sub muted" id="test-strategy-pairs-summary">—</span>
             <span class="collapsible-chevron" aria-hidden="true">▸</span>
           </button>
           <div class="collapsible-body" id="test-strategy-pairs-body">
-            <p class="pairs" id="test-strategy-pairs"></p>
+            <div class="pair-book" id="test-strategy-pairs"></div>
           </div>
         </div>
       </section>
@@ -462,12 +471,12 @@
             aria-expanded="false"
             aria-controls="htf1h-pairs-body"
           >
-            <span class="collapsible-title">Белый список</span>
+            <span class="collapsible-title">Белый и черный списки</span>
             <span class="collapsible-sub muted" id="htf1h-pairs-summary">—</span>
             <span class="collapsible-chevron" aria-hidden="true">▸</span>
           </button>
           <div class="collapsible-body" id="htf1h-pairs-body">
-            <p class="pairs" id="htf1h-pairs"></p>
+            <div class="pair-book" id="htf1h-pairs"></div>
           </div>
         </div>
       </section>
@@ -553,6 +562,7 @@
           <div class="collapsible-body" id="strategy-settings-body">
             <div id="strategy-risk-panel" class="strategy-risk-bar"></div>
             <div id="strategy-time-close-panel" class="strategy-risk-bar"></div>
+            <div id="strategy-risk-budget-panel" class="strategy-risk-bar"></div>
             <div id="strategy-dual-hedge" class="strategy-dual-hedge"></div>
             <div class="stats" id="strategy-stats"></div>
             <div class="actions" id="strategy-actions"></div>
@@ -592,7 +602,7 @@
           <div class="collapsible-body" id="strategy-panel-body">
             <div class="strategy-mode-tags" id="strategy-live-wrap">
               <div class="strategy-mode-tag-row">
-                <span class="mode-badge mode-badge-live">Live</span>
+                <span class="mode-badge mode-badge-live" id="strategy-live-badge">Live</span>
                 <span class="muted strategy-mode-hint" id="strategy-live-hint">Реальный API</span>
               </div>
               <div id="strategy-enable-bulk" class="strategy-enable-bulk"></div>
@@ -633,12 +643,250 @@
             aria-expanded="false"
             aria-controls="strategy-pairs-body"
           >
-            <span class="collapsible-title">Белый список</span>
+            <span class="collapsible-title">Белый и черный списки</span>
             <span class="collapsible-sub muted" id="strategy-pairs-summary">—</span>
             <span class="collapsible-chevron" aria-hidden="true">▸</span>
           </button>
           <div class="collapsible-body" id="strategy-pairs-body">
-            <p class="pairs" id="strategy-pairs"></p>
+            <div class="pair-book" id="strategy-pairs"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel panel-koly hidden" id="panel-koly" data-admin-only>
+        <div class="panel-head">
+          <div class="panel-title">
+            <div class="panel-title-row">
+              <h2>Торговля на колах</h2>
+              <details class="ui-hint">
+                <summary class="ui-hint-btn" aria-label="Подсказка">i</summary>
+                <div class="ui-hint-body">
+                  Шорт колов без отката. Список монет тот же, что у скринера «Колы», режим «у хая».
+                  Bybit: живые ключи, если они есть, иначе демо. Стоп и тейк на бирже, закрытие по времени — когда прибыль выше порога.
+                </div>
+              </details>
+            </div>
+            <p class="muted">Шорт колов без отката</p>
+          </div>
+          <div class="panel-head-actions">
+            <button type="button" class="btn btn-sm" id="koly-refresh">Обновить список</button>
+            <button type="button" class="btn ghost btn-sm panel-stats-btn" data-stats-scope="koly">Статистика</button>
+            <span class="badge stopped" id="koly-state">STOPPED</span>
+          </div>
+        </div>
+        <div class="collapsible-section is-collapsed bot-settings-collapsible" id="koly-settings-section">
+          <button
+            type="button"
+            class="collapsible-toggle"
+            id="koly-settings-toggle"
+            data-collapsible-toggle
+            aria-expanded="false"
+            aria-controls="koly-settings-body"
+          >
+            <span class="collapsible-title">Настройки</span>
+            <span class="collapsible-sub muted" id="koly-settings-summary">SL −15% · TP +15% · время 60 мин &gt; 10%</span>
+            <span class="collapsible-chevron" aria-hidden="true">▸</span>
+          </button>
+          <div class="collapsible-body" id="koly-settings-body">
+            <div class="strategy-risk-bar" id="koly-settings">
+              <div class="strategy-risk-bar-inner">
+                <label class="strategy-dual-hedge-label" title="Включить шорты по колам без отката">
+                  <input type="checkbox" id="koly-enabled" />
+                  <span class="strategy-dual-hedge-title-text"><strong>Торговля</strong></span>
+                </label>
+                <label class="strategy-risk-field">
+                  <span class="muted">Макс. открытых</span>
+                  <input type="number" class="numeric-setting-input" id="koly-max" min="0" max="100" step="1" value="8" inputmode="numeric" />
+                </label>
+                <label class="strategy-risk-field">
+                  <span class="muted">Ставка</span>
+                  <input type="number" class="numeric-setting-input" id="koly-stake" min="1" step="1" value="5" inputmode="decimal" />
+                  <span class="numeric-setting-suffix">USDT</span>
+                </label>
+                <label class="strategy-risk-field">
+                  <span class="muted">SL</span>
+                  <input type="number" class="numeric-setting-input" id="koly-sl" min="0.5" max="50" step="0.1" value="15" inputmode="decimal" />
+                  <span class="numeric-setting-suffix">%</span>
+                </label>
+                <label class="strategy-risk-field">
+                  <span class="muted">TP</span>
+                  <input type="number" class="numeric-setting-input" id="koly-tp" min="0.5" max="50" step="0.1" value="15" inputmode="decimal" />
+                  <span class="numeric-setting-suffix">%</span>
+                </label>
+                <label class="strategy-dual-hedge-label" title="Закрыть, когда после срока прибыль выше порога">
+                  <input type="checkbox" id="koly-time-enabled" checked />
+                  <span class="strategy-dual-hedge-title-text"><strong>По времени</strong></span>
+                </label>
+                <label class="strategy-risk-field">
+                  <span class="muted">Через</span>
+                  <input type="number" class="numeric-setting-input" id="koly-time-min" min="1" max="10080" step="1" value="60" inputmode="numeric" />
+                  <span class="numeric-setting-suffix">мин</span>
+                </label>
+                <label class="strategy-risk-field">
+                  <span class="muted">Прибыль &gt;</span>
+                  <input type="number" class="numeric-setting-input" id="koly-time-tp" min="0.5" max="50" step="0.1" value="10" inputmode="decimal" />
+                  <span class="numeric-setting-suffix">%</span>
+                </label>
+                <button type="button" class="btn btn-sm primary" id="koly-save">Сохранить</button>
+              </div>
+              <p id="koly-msg" class="pair-msg hidden"></p>
+            </div>
+          </div>
+        </div>
+        <div class="collapsible-section is-collapsed bot-balance-collapsible" id="koly-balance-section">
+          <button
+            type="button"
+            class="collapsible-toggle"
+            id="koly-balance-toggle"
+            data-collapsible-toggle
+            aria-expanded="false"
+            aria-controls="koly-balance-body"
+          >
+            <span class="collapsible-title">Баланс и прибыль</span>
+            <span class="collapsible-sub muted" id="koly-balance-summary">—</span>
+            <span class="collapsible-chevron" aria-hidden="true">▸</span>
+          </button>
+          <div class="collapsible-body" id="koly-balance-body"></div>
+        </div>
+        <div class="collapsible-section is-collapsed trades-collapsible" id="koly-trades-section">
+          <button
+            type="button"
+            class="collapsible-toggle"
+            id="koly-trades-toggle"
+            data-collapsible-toggle
+            aria-expanded="false"
+            aria-controls="koly-trades-body"
+          >
+            <span class="collapsible-title">Открытые сделки</span>
+            <span class="collapsible-sub muted" id="koly-trades-summary">нет сделок · развернуть</span>
+            <span class="collapsible-chevron" aria-hidden="true">▸</span>
+          </button>
+          <div class="collapsible-body" id="koly-trades-body">
+            <div class="trades-list" id="koly-trades"></div>
+          </div>
+        </div>
+        <div class="collapsible-section is-collapsed pairs-collapsible" id="koly-holds-section">
+          <button
+            type="button"
+            class="collapsible-toggle"
+            id="koly-holds-toggle"
+            data-collapsible-toggle
+            aria-expanded="false"
+            aria-controls="koly-holds-body"
+          >
+            <span class="collapsible-title">Колы без отката</span>
+            <span class="collapsible-sub muted" id="koly-holds-summary">—</span>
+            <span class="collapsible-chevron" aria-hidden="true">▸</span>
+          </button>
+          <div class="collapsible-body" id="koly-holds-body">
+            <p class="pairs" id="koly-holds">Список появится после загрузки.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel panel-spot hidden" id="panel-spot" data-admin-only>
+        <div class="panel-head">
+          <div class="panel-title">
+            <div class="panel-title-row">
+              <h2>Тестовый спот</h2>
+              <details class="ui-hint">
+                <summary class="ui-hint-btn" aria-label="Подсказка">i</summary>
+                <div class="ui-hint-body">
+                  Как тестовые стратегии: только Demo API и весь общий список пар.
+                  Имя пары совпадает с фьючерсом, но это спотовый рынок. Лонг, без плеча.
+                </div>
+              </details>
+            </div>
+            <p class="muted">Demo · весь список пар · лонг</p>
+          </div>
+          <div class="panel-head-actions">
+            <button type="button" class="btn ghost btn-sm panel-stats-btn" data-stats-scope="spot">Статистика</button>
+            <span class="badge stopped" id="spot-state">STOPPED</span>
+          </div>
+        </div>
+        <div class="collapsible-section is-collapsed bot-settings-collapsible" id="spot-settings-section">
+          <button
+            type="button"
+            class="collapsible-toggle"
+            id="spot-settings-toggle"
+            data-collapsible-toggle
+            aria-expanded="false"
+            aria-controls="spot-settings-body"
+          >
+            <span class="collapsible-title">Настройки</span>
+            <span class="collapsible-sub muted" id="spot-settings-summary">ставка 15 USDT · макс 8</span>
+            <span class="collapsible-chevron" aria-hidden="true">▸</span>
+          </button>
+          <div class="collapsible-body" id="spot-settings-body">
+            <div class="strategy-risk-bar" id="spot-settings">
+              <div class="strategy-risk-bar-inner">
+                <label class="strategy-dual-hedge-label" title="Покупать спот по сигналам включённых стратегий">
+                  <input type="checkbox" id="spot-enabled" />
+                  <span class="strategy-dual-hedge-title-text"><strong>Торговля</strong></span>
+                </label>
+                <label class="strategy-risk-field">
+                  <span class="muted">Макс. открытых</span>
+                  <input type="number" class="numeric-setting-input" id="spot-max" min="0" max="100" step="1" value="8" inputmode="numeric" />
+                </label>
+                <label class="strategy-risk-field">
+                  <span class="muted">Ставка</span>
+                  <input type="number" class="numeric-setting-input" id="spot-stake" min="1" step="1" value="15" inputmode="decimal" />
+                  <span class="numeric-setting-suffix">USDT</span>
+                </label>
+                <button type="button" class="btn btn-sm primary" id="spot-save">Сохранить</button>
+              </div>
+              <p id="spot-msg" class="pair-msg hidden"></p>
+            </div>
+          </div>
+        </div>
+        <div class="collapsible-section is-collapsed" id="spot-strategies-section">
+          <button
+            type="button"
+            class="collapsible-toggle"
+            id="spot-strategies-toggle"
+            data-collapsible-toggle
+            aria-expanded="false"
+            aria-controls="spot-strategies-body"
+          >
+            <span class="collapsible-title">Стратегии</span>
+            <span class="collapsible-sub muted" id="spot-strategies-summary">—</span>
+            <span class="collapsible-chevron" aria-hidden="true">▸</span>
+          </button>
+          <div class="collapsible-body" id="spot-strategies-body">
+            <p class="muted strategy-mode-hint">Те же стратегии, что на панели «Тестовые»: инверсия, свой SL/TP, стоп, тейк, сторона и ML. Галочка включает покупку спота. Пока свой список не сохранён, спот повторяет переключатели тестовых. Шорт на споте не покупается.</p>
+            <ul id="spot-strategy-toggles" class="strategy-toggle-list"></ul>
+          </div>
+        </div>
+        <div class="collapsible-section is-collapsed bot-balance-collapsible" id="spot-balance-section">
+          <button
+            type="button"
+            class="collapsible-toggle"
+            id="spot-balance-toggle"
+            data-collapsible-toggle
+            aria-expanded="false"
+            aria-controls="spot-balance-body"
+          >
+            <span class="collapsible-title">Баланс и прибыль</span>
+            <span class="collapsible-sub muted" id="spot-balance-summary">—</span>
+            <span class="collapsible-chevron" aria-hidden="true">▸</span>
+          </button>
+          <div class="collapsible-body" id="spot-balance-body"></div>
+        </div>
+        <div class="collapsible-section is-collapsed trades-collapsible" id="spot-trades-section">
+          <button
+            type="button"
+            class="collapsible-toggle"
+            id="spot-trades-toggle"
+            data-collapsible-toggle
+            aria-expanded="false"
+            aria-controls="spot-trades-body"
+          >
+            <span class="collapsible-title">Открытые сделки</span>
+            <span class="collapsible-sub muted" id="spot-trades-summary">нет сделок · развернуть</span>
+            <span class="collapsible-chevron" aria-hidden="true">▸</span>
+          </button>
+          <div class="collapsible-body" id="spot-trades-body">
+            <div class="trades-list" id="spot-trades"></div>
           </div>
         </div>
       </section>
@@ -1199,6 +1447,8 @@
             <button type="button" class="btn btn-sm pnl-dash-scope hidden" data-pnl-dash-scope="finder">ML Finder</button>
             <button type="button" class="btn btn-sm pnl-dash-scope" data-pnl-dash-scope="strategy">Стратегии</button>
             <button type="button" class="btn btn-sm pnl-dash-scope" data-pnl-dash-scope="test_strategy">Тестовые</button>
+            <button type="button" class="btn btn-sm pnl-dash-scope" data-pnl-dash-scope="koly">Колы</button>
+            <button type="button" class="btn btn-sm pnl-dash-scope" data-pnl-dash-scope="spot">Тест. спот</button>
             <button type="button" class="btn btn-sm pnl-dash-scope hidden" data-pnl-dash-scope="grid">Grid</button>
             <button type="button" class="btn btn-sm pnl-dash-scope hidden" data-pnl-dash-scope="bybitgrid">Bybit Grid</button>
           </div>
@@ -1236,7 +1486,7 @@
       </div>
 
       <p class="muted modal-note pnl-dashboard-note">
-        Доля каждой стратегии в суммарном доходе и в суммарном расходе (закрытые сделки). Цвет — одна стратегия на обеих диаграммах.
+        Доля каждой стратегии в доходе и расходе после комиссии 0.1%×2. Цвет — одна стратегия на обеих диаграммах.
       </p>
 
       <div id="pnl-dashboard-summary" class="stats-summary-grid pnl-dashboard-summary"></div>
@@ -1307,8 +1557,8 @@
               <th>Стратегия / модель</th>
               <th>Успешные</th>
               <th>Неуспешные</th>
-              <th>Прибыль</th>
-              <th>Потери</th>
+              <th title="После комиссии 0.1% на вход и 0.1% на выход">Прибыль с комиссией</th>
+              <th title="После комиссии 0.1% на вход и 0.1% на выход">Потери с комиссией</th>
             </tr>
           </thead>
           <tbody id="stats-table-body"></tbody>
@@ -1360,6 +1610,8 @@
             <span class="history-filter-label">Бот</span>
             <div class="logs-filters rating-bot-pills" role="group" aria-label="Бот рейтинга">
               <button type="button" class="btn btn-sm rating-bot is-active" data-rating-bot="all">Все</button>
+              <button type="button" class="btn btn-sm rating-bot" data-rating-bot="koly">Колы</button>
+              <button type="button" class="btn btn-sm rating-bot" data-rating-bot="spot">Тест. спот</button>
             </div>
           </div>
           <div class="history-filter-group">
@@ -1391,12 +1643,34 @@
               <button type="button" class="btn btn-sm rating-side" data-rating-side="short">Шорт</button>
             </div>
           </div>
+          <div class="history-filter-group">
+            <span class="history-filter-label">Тип</span>
+            <div class="logs-filters rating-inv-pills" role="group" aria-label="Тип сделок рейтинга">
+              <button type="button" class="btn btn-sm rating-inv is-active" data-rating-inv="all">Все</button>
+              <button type="button" class="btn btn-sm rating-inv" data-rating-inv="inv">Инвертированные</button>
+              <button type="button" class="btn btn-sm rating-inv" data-rating-inv="plain">Обычные</button>
+            </div>
+          </div>
         </div>
 
         <div class="rating-summary" id="rating-summary" aria-live="polite"></div>
       </div>
 
       <div class="rating-shell">
+        <div class="rating-pair-search hidden" id="rating-pair-search-wrap">
+          <label class="rating-pair-search-label" for="rating-pair-search">Пара</label>
+          <input
+            id="rating-pair-search"
+            type="search"
+            class="rating-pair-search-input"
+            placeholder="Поиск пары: BTC, ETH, PEPE…"
+            autocomplete="off"
+            spellcheck="false"
+            enterkeyhint="search"
+            aria-label="Поиск по парам"
+          />
+          <span class="rating-pair-search-count muted" id="rating-pair-search-count" aria-live="polite"></span>
+        </div>
         <div class="stats-table-wrap rating-table-wrap">
           <table class="stats-table rating-table" id="rating-table">
             <thead>
@@ -1414,8 +1688,67 @@
             <tbody id="rating-table-body"></tbody>
           </table>
         </div>
+        <div id="rating-pagination" class="history-pagination rating-pagination hidden" hidden>
+          <button type="button" class="btn btn-sm ghost" id="rating-page-prev">← Назад</button>
+          <span id="rating-page-info" class="history-page-info">—</span>
+          <button type="button" class="btn btn-sm ghost" id="rating-page-next">Вперёд →</button>
+        </div>
         <p class="muted logs-footnote rating-footnote" id="rating-status">Загрузка…</p>
       </div>
+    </div>
+
+    <div id="screeners-view" class="logs-view screeners-view hidden" aria-hidden="true">
+      <div class="logs-toolbar history-toolbar">
+        <button type="button" class="btn ghost" id="screeners-back-btn">← Панель</button>
+        <div class="forecast-head">
+          <div class="screeners-title-row">
+            <h2 class="logs-title">Скринеры</h2>
+            <button type="button" class="btn btn-sm ghost" id="screeners-refresh-btn">Обновить</button>
+          </div>
+          <p class="muted">Колы на Bybit: подъём за 6–24 часа. «Без отката» оставляет только те, что ещё у хая.</p>
+        </div>
+      </div>
+      <div class="screeners-bar">
+        <span class="history-filter-label">Колы</span>
+        <div class="stats-period-toggle" role="group" aria-label="Откат">
+          <button type="button" class="btn btn-sm stats-period-btn is-active" data-koly-mode="all" aria-pressed="true">С откатом</button>
+          <button type="button" class="btn btn-sm stats-period-btn" data-koly-mode="hold" aria-pressed="false">Без отката</button>
+        </div>
+      </div>
+      <p id="screeners-status" class="muted screeners-status">Загрузка…</p>
+      <div id="screeners-list" class="screeners-list"></div>
+    </div>
+
+    <div id="forecast-view" class="logs-view forecast-view hidden" aria-hidden="true">
+      <div class="logs-toolbar history-toolbar">
+        <button type="button" class="btn ghost" id="forecast-back-btn">← Панель</button>
+        <div class="forecast-head">
+          <h2 class="logs-title">Прогноз</h2>
+          <p class="muted">Правила выбранных стратегий на последней закрытой 5-минутной свече. Это момент входа и цены выхода, не прогноз будущей цены.</p>
+        </div>
+      </div>
+      <form id="forecast-form" class="forecast-form">
+        <div class="history-filter-group">
+          <label class="history-filter-label" for="forecast-pair">Пара</label>
+          <input id="forecast-pair" class="history-pair-input" type="text" list="forecast-pairs" placeholder="BTC или BTC/USDT:USDT" autocomplete="off" required />
+          <datalist id="forecast-pairs"></datalist>
+        </div>
+        <div class="history-filter-group forecast-strat-group">
+          <div class="forecast-strat-head">
+            <span class="history-filter-label">Стратегии</span>
+            <div class="forecast-strat-actions">
+              <button type="button" class="btn btn-sm ghost" id="forecast-strat-all">Все</button>
+              <button type="button" class="btn btn-sm ghost" id="forecast-strat-none">Снять</button>
+            </div>
+          </div>
+          <div id="forecast-strategies" class="forecast-strategies" role="group" aria-label="Стратегии для прогноза"></div>
+        </div>
+        <div class="forecast-run-row">
+          <button type="submit" class="btn primary" id="forecast-run-btn">Спрогнозировать</button>
+          <p id="forecast-error" class="error hidden"></p>
+        </div>
+      </form>
+      <div id="forecast-result" class="forecast-result" aria-live="polite"></div>
     </div>
 
     <div id="history-view" class="logs-view hidden" aria-hidden="true">
@@ -1437,6 +1770,8 @@
             <button type="button" class="btn btn-sm history-filter" data-history-scope="strategy">Стратегии</button>
             <button type="button" class="btn btn-sm history-filter" data-history-scope="htf1h">1-часовые</button>
             <button type="button" class="btn btn-sm history-filter" data-history-scope="test_strategy">Тестовые</button>
+            <button type="button" class="btn btn-sm history-filter" data-history-scope="koly">Колы</button>
+            <button type="button" class="btn btn-sm history-filter" data-history-scope="spot">Тест. спот</button>
             <button type="button" class="btn btn-sm history-filter hidden" data-history-scope="grid">Grid</button>
             <button type="button" class="btn btn-sm history-filter hidden" data-history-scope="bybitgrid">Bybit Grid</button>
           </div>
@@ -1568,6 +1903,8 @@
           <div class="logs-filters charts-bot-pills" role="group" aria-label="Бот">
             <button type="button" class="btn btn-sm charts-pill is-active" data-charts-bot="all">Все</button>
             <button type="button" class="btn btn-sm charts-pill" data-charts-bot="strategy">Стратегии</button>
+            <button type="button" class="btn btn-sm charts-pill" data-charts-bot="koly">Колы</button>
+            <button type="button" class="btn btn-sm charts-pill" data-charts-bot="spot">Тест. спот</button>
             <button type="button" class="btn btn-sm charts-pill" data-charts-bot="grid">Grid bot</button>
           </div>
         </div>
@@ -2091,11 +2428,11 @@
           <h3>6. Статистика, дашборд, история</h3>
           <ul>
             <li>
-              <strong>Статистика</strong> — таблица по стратегиям/ботам: прибыль, убыток, число успешных и неуспешных сделок.
+              <strong>Статистика</strong> — таблица по стратегиям/ботам: прибыль и убыток с комиссией 0.1%×2, число успешных и неуспешных сделок.
               Период: сегодня, вчера, неделя, месяц, всё время.
             </li>
             <li>
-              <strong>Дашборд</strong> — две диаграммы: доля стратегий в <em>доходе</em> и в <em>расходе</em> (в %).
+              <strong>Дашборд</strong> — две диаграммы: доля стратегий в <em>доходе</em> и в <em>расходе</em> после комиссии 0.1%×2.
               Фильтры по боту и периоду. Наведение на сектор или строку легенды подсвечивает стратегию.
             </li>
             <li>
@@ -2107,6 +2444,10 @@
             <li>
               <strong>Логи</strong> — поток логов в реальном времени (если нужно разобраться, почему бот не входит или остановился).
             </li>
+            <li>
+              <strong>Прогноз</strong> — пара и несколько стратегий. Кнопка смотрит последнюю закрытую 5-минутную свечу
+              и говорит: входить сейчас (лонг или шорт) и на каких ценах выходить, либо не входить.
+            </li>
           </ul>
         </section>
 
@@ -2114,7 +2455,7 @@
           <h3>7. Меню панели</h3>
           <ul>
             <li><strong>CriptoTools</strong> (иконка / название) — на главную.</li>
-            <li><strong>Аналитика</strong> — Статистика, Дашборд, Рейтинг, История, Графики, Отчёт.</li>
+            <li><strong>Аналитика</strong> — Статистика, Дашборд, Рейтинг, История, Графики, Отчёт, Прогноз.</li>
             <li><strong>Справка</strong> — Инфо, Инструкция, Изменения, Логи.</li>
             <li><strong>Настройки</strong> — ключи, лимиты, стратегии, пары.</li>
           </ul>
@@ -2227,6 +2568,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=20261113board11" defer></script>
+  <script src="app.js?v=20261203demoflag" defer></script>
 </body>
 </html>

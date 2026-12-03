@@ -52,11 +52,19 @@ const TEST_TP_MIN = 0.5;
 const TEST_TP_MAX = 50;
 const TEST_TIME_CLOSE_MIN_MIN = 1;
 const TEST_TIME_CLOSE_MIN_MAX = 10080; // 7 суток
+const SCALE_IN_LOSS_MIN = 0.5;
+const SCALE_IN_LOSS_MAX = 50;
+const SCALE_IN_REPEATS_MIN = 1;
+const SCALE_IN_REPEATS_MAX = 20;
+const BALANCE_CAP_MIN = 1;
+const BALANCE_CAP_MAX = 1000000;
 const STAKE_EDITABLE_BOTS = new Set(["grid", "strategy"]);
 const FINDER_STATS_LABEL = "ML Finder (Transformer)";
 const GRID_STATS_LABEL = "Grid (BB+ADX) + ML gate";
 const STRATEGY_STATS_LABEL = "Стратегии + ML gate";
 const BYBIT_GRID_STATS_LABEL = "Bybit Grid";
+const KOLY_STATS_LABEL = "Торговля на колах";
+const SPOT_STATS_LABEL = "Тестовый спот";
 const LLM_STATS_LABEL = "DeepSeek";
 const LLM50_STATS_LABEL = "DeepSeek 50";
 const CURSOR_STATS_LABEL = "Cursor";
@@ -122,6 +130,11 @@ let strategyRisk = {
   time_close_loss_enabled: false,
   time_close_loss_minutes: 60,
   time_close_loss_tp_pct: 1.3,
+  scale_in_enabled: false,
+  scale_in_loss_pct: 10,
+  scale_in_repeats: 1,
+  balance_cap_enabled: false,
+  balance_cap_amount: 100,
 };
 let testSettings = {
   max_open_trades: 8,
@@ -135,6 +148,11 @@ let testSettings = {
   time_close_loss_enabled: false,
   time_close_loss_minutes: 60,
   time_close_loss_tp_pct: 1.3,
+  scale_in_enabled: false,
+  scale_in_loss_pct: 10,
+  scale_in_repeats: 1,
+  balance_cap_enabled: false,
+  balance_cap_amount: 100,
 };
 let dualHedgeEnabled = false;
 let allowedBlocks = null; // null = all
@@ -163,6 +181,10 @@ let lastBybitGridRefresh = 0;
 const BYBIT_GRID_REFRESH_MS = 30000;
 const WHITELIST_REFRESH_MS = 60000;
 const whitelistCache = {};
+/** Shared strategy white/black lists. source: live | db | edit. */
+let strategyPairBook = null;
+let strategyPairBookPaint = "";
+let strategyPairMoveBusy = false;
 /** Last successful bot payload — keep UI filled while refresh is in flight / fails. */
 const botLiveCache = {};
 let serverStatusCache = null;
@@ -340,17 +362,25 @@ function isStaleTradeError(message) {
   );
 }
 
-async function closeTrade(bot, tradeId) {
+async function closeTrade(bot, tradeId, contextId = "") {
   if (settingsReadonly || demoMirrorAdmin) {
     throw new Error("Demo: только просмотр сделок администратора");
   }
   const id = String(tradeId);
-  // Shared signal-engine has no local fills — close via trade-executor / Bybit.
-  if (bot === "strategy" && sharedStackMode) {
+  if (bot === "spot") {
     return await pairConfigApi("/force-close", "POST", {
-      bot: "strategy",
+      bot: "spot",
       trade_id: Number(id),
     });
+  }
+  // Shared signal-engine has no local fills — close via trade-executor / Bybit.
+  if (bot === "strategy" && sharedStackMode) {
+    const payload = {
+      bot: "strategy",
+      trade_id: Number(id),
+    };
+    if (contextId) payload.context_id = contextId;
+    return await pairConfigApi("/force-close", "POST", payload);
   }
   try {
     return await api(bot, "/forceexit", "POST", { tradeid: id, ordertype: "market" });
@@ -533,6 +563,12 @@ function isAdminUser() {
   return (currentUser?.role || localStorage.getItem(SESSION_ROLE_KEY) || "") === "admin";
 }
 
+/** Tenant with only a Demo API key. Trading flag lives on `{user}__demo`, not the login id. */
+function tenantDemoOnly() {
+  if (isAdminUser() && !isImpersonating) return false;
+  return hasDemoSecrets && !hasLiveSecrets;
+}
+
 function saveSession() {
   const until = Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000;
   localStorage.setItem(SESSION_USER_KEY, creds.user || currentUser?.username || "");
@@ -644,7 +680,48 @@ async function refreshAuthMe() {
   return me;
 }
 
+function reclassifyAdminDemoSecrets(me) {
+  // Admin Demo API key is stored on id "admin". The status payload used to
+  // put that key on the Live slot even when demo_trading is set.
+  const dual = me?.secrets_dual;
+  if (!dual || typeof dual !== "object") return;
+  const exchanges = dual.exchanges && typeof dual.exchanges === "object" ? dual.exchanges : {};
+  const bybit = exchanges.bybit && typeof exchanges.bybit === "object" ? exchanges.bybit : {};
+  const live = bybit.live || dual.live;
+  const demo = bybit.demo || dual.demo;
+  if (!(live?.has_secrets && live.demo_trading) || demo?.has_secrets) return;
+  const demoSlot = { ...live, mode: "demo", demo_trading: true };
+  const liveSlot = {
+    user_id: "admin",
+    mode: "live",
+    has_secrets: false,
+    demo_trading: false,
+    profiles: [],
+    can_trade: false,
+    trade_block_reason: "API-ключи не заданы",
+  };
+  const nextBybit = {
+    ...bybit,
+    live: liveSlot,
+    demo: demoSlot,
+    has_live_secrets: false,
+    has_demo_secrets: true,
+  };
+  me.secrets_dual = {
+    ...dual,
+    live: liveSlot,
+    demo: demoSlot,
+    has_live_secrets: false,
+    has_demo_secrets: true,
+    exchanges: { ...exchanges, bybit: nextBybit },
+  };
+  me.has_live_secrets = false;
+  me.has_demo_secrets = true;
+  if (me.secrets?.has_secrets && me.secrets?.demo_trading) me.secrets = liveSlot;
+}
+
 function applyAuthMeState(me) {
+  reclassifyAdminDemoSecrets(me);
   isImpersonating = !!me?.impersonating;
   impersonatedBy = me?.impersonated_by || null;
   // Prefer explicit kind from /auth/me or user; never fall back to stale "live"
@@ -683,8 +760,15 @@ function applyAuthMeState(me) {
   sharedStackMode = !!(me?.shared_stack?.mode === "shared" || me?.shared_stack?.signal_engine);
   sharedStackStatus = me?.shared_stack || sharedStackStatus;
   tradingFlags = me?.trading_flags || tradingFlags;
-  if (me?.bots_control) applyBotControlSnapshot(me.bots_control);
+  if (tenantDemoOnly()) {
+    tradingFlags = { ...tradingFlags, ...(me?.trading_flags_demo || tradingFlagsDemo) };
+  }
+  const controlSnap = tenantDemoOnly() && me?.bots_control_demo
+    ? me.bots_control_demo
+    : me?.bots_control;
+  if (controlSnap) applyBotControlSnapshot(controlSnap);
   if (sharedStackMode) paintSharedStrategyState();
+  paintTestStrategyState();
   if (currentUser?.role) localStorage.setItem(SESSION_ROLE_KEY, currentUser.role);
   localStorage.setItem(SESSION_IMPERSONATING_KEY, isImpersonating ? "1" : "0");
   if (sessionToken && !botsEventsAbort) startBotsEventsStream();
@@ -706,7 +790,6 @@ function applyBlockVisibility() {
     if (!block) return;
     el.classList.toggle("hidden", !userMayUseBlock(block));
   });
-  const adminHome = isAdminUser();
   // Test + Main panels stay visible whenever the block is allowed
   // (Demo keys still required to actually trade test strategies).
   const testPanel = $("panel-test-strategies");
@@ -717,13 +800,20 @@ function applyBlockVisibility() {
   if (strategyPanel) {
     strategyPanel.classList.toggle("hidden", !userMayUseBlock("strategy"));
   }
-  const demoWrap = $("strategy-demo-wrap");
-  if (demoWrap) demoWrap.classList.toggle("hidden", !(hasDemoSecrets || adminHome));
+  const forecastBtn = $("forecast-btn");
+  if (forecastBtn) {
+    forecastBtn.classList.toggle(
+      "hidden",
+      !(userMayUseBlock("strategy") || userMayUseBlock("test_strategies"))
+    );
+  }
   const liveWrap = $("strategy-live-wrap");
   if (liveWrap) {
-    // Always show Live list when main panel is allowed; empty-keys banner covers missing keys.
+    // Always show the main list when the panel is allowed; the badge says Demo
+    // when the only connected key is a Demo API key.
     liveWrap.classList.toggle("hidden", false);
   }
+  paintStrategyModeBadge();
   const gridVisible = userMayUseBlock("grid");
   document
     .querySelectorAll('[data-history-scope="grid"], [data-pnl-dash-scope="grid"], [data-charts-bot="grid"]')
@@ -732,7 +822,27 @@ function applyBlockVisibility() {
     });
 }
 
+function paintStrategyModeBadge() {
+  const demoOnly = hasDemoSecrets && !hasLiveSecrets;
+  const badge = $("strategy-live-badge");
+  const hint = $("strategy-live-hint");
+  if (badge) {
+    badge.textContent = demoOnly ? "Demo" : "Live";
+    badge.classList.toggle("mode-badge-live", !demoOnly);
+    badge.classList.toggle("mode-badge-demo", demoOnly);
+  }
+  if (hint) {
+    hint.textContent = demoOnly
+      ? "Demo API · сделки идут в тестовые стратегии"
+      : "Реальный API";
+  }
+  const demoWrap = $("strategy-demo-wrap");
+  if (demoWrap) demoWrap.classList.toggle("hidden", !(hasLiveSecrets && hasDemoSecrets));
+}
+
 function updateMultiUserUi(me) {
+  if (typeof loadKolyPanel === "function") loadKolyPanel();
+  if (typeof loadSpotPanel === "function") loadSpotPanel();
   const role = me?.user?.role || me?.role || currentUser?.role || "";
   const secrets = me?.secrets;
   const banner = $("secrets-banner");
@@ -797,11 +907,18 @@ function updateMultiUserUi(me) {
   const statusEl = $("secrets-status");
   if (statusEl) {
     const fmt = (v) => (v === "all" ? "все" : v === "binance" ? "Binance" : "Bybit");
-    const bybitOk = !!(dual?.exchanges?.bybit?.has_live_secrets || dual?.has_live_secrets);
-    const binanceOk = !!dual?.exchanges?.binance?.has_live_secrets;
-    const parts = [];
-    if (bybitOk) parts.push("Bybit");
-    if (binanceOk) parts.push("Binance");
+    const keyBit = (name, block) => {
+      const liveOn = !!block?.has_live_secrets;
+      const demoOn = !!block?.has_demo_secrets;
+      if (liveOn && demoOn) return `${name} Live+Demo`;
+      if (demoOn) return `${name} Demo`;
+      if (liveOn) return `${name} Live`;
+      return "";
+    };
+    const parts = [
+      keyBit("Bybit", dual?.exchanges?.bybit || dual),
+      keyBit("Binance", dual?.exchanges?.binance),
+    ].filter(Boolean);
     const keysLabel = parts.length ? `ключи: ${parts.join(", ")}` : "ключи не заданы";
     statusEl.textContent = `Тест: ${fmt(tradeOnTestPref)} · Основные: ${fmt(tradeOnMainPref)} · ${keysLabel}`;
     statusEl.classList.remove("secrets-status-warn");
@@ -1181,11 +1298,13 @@ function isRetiredStatsRow(row) {
 function tradeSourceLabel(trade, bot) {
   if (bot === "finder") return FINDER_STATS_LABEL;
   if (bot === "grid") return GRID_STATS_LABEL;
+  if (bot === "koly" || isKolyTrade(trade)) return KOLY_STATS_LABEL;
   if (isLlmTrade(trade)) return LLM_STATS_LABEL;
   if (isBookTrade(trade)) return LLM50_STATS_LABEL;
   if (isCursorTrade(trade)) return CURSOR_STATS_LABEL;
   if (isCursorBookTrade(trade)) return CURSOR50_STATS_LABEL;
   if (isPriceActionTrade(trade)) return "Price Action";
+  const venue = String(trade?.exchange || "").toLowerCase() === "binance" ? " · Binance" : "";
   if (trade.enter_tag) {
     const raw = String(trade.enter_tag);
     let tag = raw.replace(/:hedge$/i, "").replace(/:inv$/i, "");
@@ -1193,12 +1312,12 @@ function tradeSourceLabel(trade, bot) {
     const bits = [];
     if (/:inv/i.test(raw)) bits.push("инв");
     if (/:hedge/i.test(raw)) bits.push("хедж");
-    return strategyLabel(tag) + (bits.length ? ` · ${bits.join(" · ")}` : "");
+    return strategyLabel(tag) + (bits.length ? ` · ${bits.join(" · ")}` : "") + venue;
   }
   if (trade.strategy && trade.strategy !== "MultiStrategyRouter") {
-    return strategyLabel(trade.strategy);
+    return strategyLabel(trade.strategy) + venue;
   }
-  return "Без тега";
+  return "Без тега" + venue;
 }
 
 function exitReasonLabel(reason) {
@@ -1432,6 +1551,14 @@ const STATS_SCOPE_META = {
     note: "Закрытые сделки Grid на Demo-счёте администратора, даже если бот остановлен.",
   },
   bybitgrid: { title: "Статистика — Bybit Grid", note: "Закрытые нативные grid-боты на бирже Bybit." },
+  koly: {
+    title: "Статистика — торговля на колах",
+    note: "Закрытые шорты колов без отката. Прибыль после комиссии 0.1%×2.",
+  },
+  spot: {
+    title: "Статистика — тестовый спот",
+    note: "Закрытые покупки на Bybit Spot, Demo. Прибыль после комиссии 0.1%×2.",
+  },
 };
 
 let pairlistMode = "scanner";
@@ -1503,7 +1630,13 @@ function applyControlEvent(ev) {
     const bot = ev.payload.bot;
     botsControl[bot] = ev.payload;
     if (typeof ev.payload.desired === "boolean") {
-      tradingFlags = { ...tradingFlags, [bot]: !!ev.payload.desired };
+      const on = !!ev.payload.desired;
+      tradingFlags = { ...tradingFlags, [bot]: on };
+      if (tenantDemoOnly()) {
+        tradingFlagsDemo = { ...tradingFlagsDemo, [bot]: on };
+      } else {
+        tradingFlagsLive = { ...tradingFlagsLive, [bot]: on };
+      }
     }
     paintControlState(bot);
     if (bot === "strategy") paintSharedStrategyState();
@@ -1522,7 +1655,10 @@ async function startBotsEventsStream() {
   botsEventsAbort = ac;
   const headers = { ...sessionHeader(), Accept: "text/event-stream" };
   try {
-    const res = await fetch(`/api/pair-config/bots/events?after=${botsEventsLastId}`, {
+    const eventsMode = tenantDemoOnly() ? "demo" : "live";
+    const res = await fetch(
+      `/api/pair-config/bots/events?after=${botsEventsLastId}&account_mode=${eventsMode}`,
+      {
       headers,
       signal: ac.signal,
     });
@@ -1567,28 +1703,38 @@ async function startBotsEventsStream() {
 }
 
 async function setBotEnabled(bot, enabled, accountMode = "live") {
-  // Optimistic
-  botsControl[bot] = {
-    ...(botsControl[bot] || {}),
-    bot,
-    desired: !!enabled,
-    enabled: !!enabled,
-    status: enabled ? "STARTING" : "STOPPING",
-  };
-  tradingFlags = { ...tradingFlags, [bot]: !!enabled };
-  if (accountMode === "demo") {
-    tradingFlagsDemo = { ...tradingFlagsDemo, [bot]: !!enabled };
+  const on = !!enabled;
+  // Demo switch must not overwrite the live control snapshot. Test entries
+  // follow tradingFlagsDemo; the main badge follows botsControl / tradingFlags.
+  const demoOnlyToggle = accountMode === "demo" && !tenantDemoOnly();
+  if (demoOnlyToggle) {
+    tradingFlagsDemo = { ...tradingFlagsDemo, [bot]: on };
+    if (bot === "strategy") paintTestStrategyState();
   } else {
-    tradingFlagsLive = { ...tradingFlagsLive, [bot]: !!enabled };
+    botsControl[bot] = {
+      ...(botsControl[bot] || {}),
+      bot,
+      desired: on,
+      enabled: on,
+      status: on ? "STARTING" : "STOPPING",
+    };
+    tradingFlags = { ...tradingFlags, [bot]: on };
+    if (tenantDemoOnly() || accountMode === "demo") {
+      tradingFlagsDemo = { ...tradingFlagsDemo, [bot]: on };
+    } else {
+      tradingFlagsLive = { ...tradingFlagsLive, [bot]: on };
+    }
+    paintControlState(bot);
   }
-  paintControlState(bot);
   const snap = await pairConfigApi(`/bots/${bot}`, "PATCH", {
-    enabled: !!enabled,
+    enabled: on,
     account_mode: accountMode === "demo" ? "demo" : "live",
   });
-  if (snap?.bot || snap?.desired != null) {
+  if (!demoOnlyToggle && (snap?.bot || snap?.desired != null)) {
     botsControl[bot] = { ...(botsControl[bot] || {}), ...snap, bot };
     paintControlState(bot);
+  } else if (bot === "strategy") {
+    paintTestStrategyState();
   }
   return snap;
 }
@@ -1608,6 +1754,33 @@ function sharedStrategyStateHint() {
   // Only offline when both are known-down (avoid flap on one unit restart).
   if (sig.active === false && exe.active === false) return "offline";
   return "";
+}
+
+function testAutotradeOn() {
+  // Test entries run on the Demo API. Two keys → the Demo switch.
+  // One Demo key → that single switch (login flag or demo flag).
+  if (hasLiveSecrets && hasDemoSecrets) return !!tradingFlagsDemo.strategy;
+  if (!hasDemoSecrets && !tenantDemoOnly()) return false;
+  return !!(tradingFlags.strategy || tradingFlagsDemo.strategy);
+}
+
+function paintTestStrategyState() {
+  const el = $("test-strategy-state");
+  if (!el) return;
+  const sig = sharedStackStatus.signal_engine || {};
+  const exe = sharedStackStatus.trade_executor || {};
+  if (sig.active === false && exe.active === false) {
+    el.textContent = "OFFLINE";
+    el.className = "badge stopped";
+    el.title = "Signal Engine или Executor не работает — см. Настройки";
+    return;
+  }
+  const on = testAutotradeOn();
+  el.textContent = on ? "RUNNING" : "STOPPED";
+  el.className = `badge ${on ? "running" : "stopped"}`;
+  el.title = on
+    ? "Demo API · автоторговля тестовых включена"
+    : "Автоторговля тестовых выключена — Настройки → Demo";
 }
 
 function paintSharedStrategyState() {
@@ -1886,7 +2059,9 @@ function isBotStatsLabel(name) {
   return (
     name === FINDER_STATS_LABEL ||
     name === GRID_STATS_LABEL ||
-    name === BYBIT_GRID_STATS_LABEL
+    name === BYBIT_GRID_STATS_LABEL ||
+    name === KOLY_STATS_LABEL ||
+    name === SPOT_STATS_LABEL
   );
 }
 
@@ -1990,10 +2165,12 @@ function filterStatsRows(rows, scope, catalog = strategyCatalog) {
   if (scope === "cursor50") {
     return visible.filter((r) => isCursorBookStatsRow(r));
   }
+  if (scope === "koly") return visible.filter((r) => r.name === KOLY_STATS_LABEL);
+  if (scope === "spot") return visible.filter((r) => r.name === SPOT_STATS_LABEL);
   return visible;
 }
 
-function buildStatsRows(finderTrades, stratTrades, gridTrades, bybitHistory, catalog) {
+function buildStatsRows(finderTrades, stratTrades, gridTrades, bybitHistory, catalog, spotTrades = []) {
   const rows = new Map();
 
   const ensure = (key, displayName) => {
@@ -2017,14 +2194,23 @@ function buildStatsRows(finderTrades, stratTrades, gridTrades, bybitHistory, cat
   ensure(FINDER_STATS_LABEL, FINDER_STATS_LABEL);
   ensure(GRID_STATS_LABEL, GRID_STATS_LABEL);
   ensure(BYBIT_GRID_STATS_LABEL, BYBIT_GRID_STATS_LABEL);
+  ensure(KOLY_STATS_LABEL, KOLY_STATS_LABEL);
+  ensure(SPOT_STATS_LABEL, SPOT_STATS_LABEL);
   // Keep every catalog strategy row (incl. disabled) so add/remove toggles never drop history labels.
   for (const s of catalog) ensure(s.id, strategyCatalogLabel(s));
 
   for (const t of finderTrades) addClosedTradeToRow(ensure(FINDER_STATS_LABEL, FINDER_STATS_LABEL), t);
   for (const t of gridTrades) addClosedTradeToRow(ensure(GRID_STATS_LABEL, GRID_STATS_LABEL), t);
   for (const t of stratTrades) {
+    if (isKolyTrade(t)) {
+      addClosedTradeToRow(ensure(KOLY_STATS_LABEL, KOLY_STATS_LABEL), t);
+      continue;
+    }
     const key = tradeStatsRowKey(t, "strategy");
     addClosedTradeToRow(ensure(key, tradeSourceLabel(t, "strategy")), t);
+  }
+  for (const t of spotTrades || []) {
+    addClosedTradeToRow(ensure(SPOT_STATS_LABEL, SPOT_STATS_LABEL), t);
   }
   for (const item of bybitHistory) {
     addBybitGridToRow(ensure(BYBIT_GRID_STATS_LABEL, BYBIT_GRID_STATS_LABEL), item);
@@ -2034,6 +2220,8 @@ function buildStatsRows(finderTrades, stratTrades, gridTrades, bybitHistory, cat
     FINDER_STATS_LABEL,
     GRID_STATS_LABEL,
     BYBIT_GRID_STATS_LABEL,
+    KOLY_STATS_LABEL,
+    SPOT_STATS_LABEL,
     ...catalog.map((s) => s.id),
   ];
   const result = [];
@@ -2056,7 +2244,8 @@ function buildHistoryEntries(
   dateFrom = "",
   dateTo = "",
   strategyFilter = "all",
-  pairFilter = ""
+  pairFilter = "",
+  spotTrades = []
 ) {
   const entries = [];
   const modelScopes = new Set(["llm", "llm50", "cursor", "cursor50"]);
@@ -2072,9 +2261,25 @@ function buildHistoryEntries(
       entries.push({ kind: "trade", bot: "finder", trade: t });
     }
   }
-  if (ftBots.includes("strategy") || scope === "test_strategy" || scope === "htf1h" || modelScopes.has(scope)) {
+  if (
+    ftBots.includes("strategy") ||
+    scope === "test_strategy" ||
+    scope === "htf1h" ||
+    scope === "koly" ||
+    modelScopes.has(scope)
+  ) {
     for (const t of filterClosedTrades(stratTrades, period, dateFrom, dateTo)) {
+      if (isKolyTrade(t)) {
+        if (scope === "all" || scope === "koly") entries.push({ kind: "trade", bot: "koly", trade: t });
+        continue;
+      }
+      if (scope === "koly") continue;
       entries.push({ kind: "trade", bot: "strategy", trade: t });
+    }
+  }
+  if (scope === "all" || scope === "spot") {
+    for (const t of filterClosedTrades(spotTrades, period, dateFrom, dateTo)) {
+      entries.push({ kind: "trade", bot: "spot", trade: t });
     }
   }
   if (ftBots.includes("grid")) {
@@ -2157,6 +2362,8 @@ function bybitExitLabel(item) {
 
 function historyBotLabel(entry) {
   if (entry.kind === "bybit") return BYBIT_GRID_STATS_LABEL;
+  if (entry.bot === "koly" || (entry.trade && isKolyTrade(entry.trade))) return KOLY_STATS_LABEL;
+  if (entry.bot === "spot") return SPOT_STATS_LABEL;
   if (entry.bot === "finder") return FINDER_STATS_LABEL;
   if (entry.bot === "grid") return GRID_STATS_LABEL;
   if (entry.bot === "strategy" && entry.trade && isPriceActionTrade(entry.trade)) return "Price Action";
@@ -2166,6 +2373,8 @@ function historyBotLabel(entry) {
 
 function historyBotClass(entry) {
   if (entry.kind === "bybit") return "bot-bybitgrid";
+  if (entry.bot === "koly" || (entry.trade && isKolyTrade(entry.trade))) return "bot-koly";
+  if (entry.bot === "spot") return "bot-spot";
   if (entry.bot === "finder") return "bot-finder";
   if (entry.bot === "grid") return "bot-grid";
   if (entry.bot === "strategy" && entry.trade && isPriceActionTrade(entry.trade)) return "bot-priceaction";
@@ -3384,7 +3593,8 @@ function getFilteredHistoryEntries(data) {
     historyDateFrom,
     historyDateTo,
     historyStrategyFilter,
-    historyPairFilter
+    historyPairFilter,
+    data.spotTrades
   );
 }
 
@@ -3622,17 +3832,24 @@ function chartTimeframe(trade) {
   return { interval: "5", tfMs: 5 * 60 * 1000, label: "5м" };
 }
 
+function chartBook(bot, trade) {
+  if (isKolyTrade(trade)) return "koly";
+  if (bot === "spot") return "spot";
+  return bot;
+}
+
 function ingestClosedChartTrades(data) {
   const out = [];
   const groups = [
     ["finder", data?.finderTrades],
     ["strategy", data?.stratTrades],
     ["grid", data?.gridTrades],
+    ["spot", data?.spotTrades],
   ];
   for (const [bot, list] of groups) {
     for (const trade of list || []) {
       if (!trade?.pair || trade.is_open || isRetiredTrade(trade)) continue;
-      out.push({ bot, trade, open: false });
+      out.push({ bot: chartBook(bot, trade), trade, open: false });
     }
   }
   return out;
@@ -3644,7 +3861,7 @@ function ingestOpenChartTrades(bundle) {
   for (const bot of Object.keys(bots)) {
     for (const trade of bots[bot]?.trades || []) {
       if (!trade?.pair || !trade.open_date || isRetiredTrade(trade)) continue;
-      out.push({ bot, trade, open: true });
+      out.push({ bot: chartBook(bot, trade), trade, open: true });
     }
   }
   return out;
@@ -3680,14 +3897,16 @@ function chartEntryTime(entry) {
 
 function normalizeChartsBot(bot) {
   const raw = String(bot || "all").toLowerCase();
-  if (raw === "strategy" || raw === "grid") return raw;
+  if (raw === "strategy" || raw === "grid" || raw === "koly" || raw === "spot") return raw;
   return "all";
 }
 
 function filterChartEntries(strategy) {
   let list = chartUniverse().filter(chartEntryInPeriod);
   const bot = chartsBot === "grid" && !userMayUseBlock("grid") ? "all" : chartsBot;
-  if (bot === "strategy" || bot === "grid") list = list.filter((e) => e.bot === bot);
+  if (bot === "strategy" || bot === "grid" || bot === "koly" || bot === "spot") {
+    list = list.filter((e) => e.bot === bot);
+  }
   if (chartsSide === "long") list = list.filter((e) => !e.trade.is_short);
   else if (chartsSide === "short") list = list.filter((e) => Boolean(e.trade.is_short));
   if (strategy && strategy !== "all") {
@@ -4015,6 +4234,7 @@ async function loadChartModel(entry) {
     start: String(Math.floor(openMs - (CHART_SETUP_BARS + 3) * tf.tfMs)),
     end: String(Math.floor(endMs)),
   });
+  if (entry.bot === "spot") params.set("category", "spot");
   const data = await pairConfigApi(`/market-klines?${params}`);
   const model = buildTradeChartModel(entry, data, {
     tfLabel: tf.label,
@@ -5304,6 +5524,9 @@ function updatePnlDashFilterUi() {
   document.querySelectorAll(".pnl-dash-side").forEach((btn) => {
     btn.classList.toggle("is-active", (btn.dataset.pnlDashSide || "all") === pnlDashSide);
   });
+  document.querySelectorAll(".pnl-dash-mode").forEach((btn) => {
+    btn.classList.toggle("is-active", (btn.dataset.pnlDashMode || "all") === pnlDashMode);
+  });
 }
 
 function renderPnlDashboard(data) {
@@ -5327,7 +5550,18 @@ function renderPnlDashboard(data) {
     pnlDashSide === "all"
       ? filterBybitHistory(data.bybitHistory, pnlDashPeriod, pnlDashDateFrom, pnlDashDateTo)
       : [];
-  const built = buildStatsRows(finderFiltered, stratFiltered, gridFiltered, bybitFiltered, catalog);
+  const spotFiltered = filterTradesBySide(
+    filterClosedTrades(data.spotTrades, pnlDashPeriod, pnlDashDateFrom, pnlDashDateTo),
+    pnlDashSide,
+  );
+  const built = buildStatsRows(
+    finderFiltered,
+    stratFiltered,
+    gridFiltered,
+    bybitFiltered,
+    catalog,
+    spotFiltered
+  );
   let rows;
   if (pnlDashTf === "1h") {
     rows = filterStatsRows(built, "htf1h", catalog);
@@ -5337,12 +5571,14 @@ function renderPnlDashboard(data) {
 
   let totalProfit = 0;
   let totalLoss = 0;
+  let totalFees = 0;
   let totalWins = 0;
   let totalLosses = 0;
   let totalClosed = 0;
   for (const r of rows) {
     totalProfit += r.profit;
     totalLoss += r.loss;
+    totalFees += r.fees || 0;
     totalWins += r.wins;
     totalLosses += r.losses;
     totalClosed += r.closed || r.wins + r.losses + (r.flat || 0);
@@ -5358,15 +5594,15 @@ function renderPnlDashboard(data) {
     summaryEl.innerHTML = `
       ${warnHtml}
       <div class="stats-kpi stats-kpi-income">
-        <span>Доход</span>
+        <span>Доход с комиссией</span>
         <strong class="pos">${fmtUsd(totalProfit)}</strong>
       </div>
       <div class="stats-kpi stats-kpi-expense">
-        <span>Расход</span>
+        <span>Расход с комиссией</span>
         <strong class="neg">${fmtUsd(totalLoss)}</strong>
       </div>
       <div class="stats-kpi stats-kpi-net">
-        <span>Итого</span>
+        <span>Итого с комиссией</span>
         <strong class="${pnlClass(net)}">${fmtUsdSigned(net)}</strong>
       </div>
       <div class="stats-kpi stats-kpi-ratio">
@@ -5383,13 +5619,13 @@ function renderPnlDashboard(data) {
   const incomeTotalEl = $("pnl-income-total");
   if (incomeTotalEl) {
     incomeTotalEl.textContent = income.total
-      ? `Сумма ${fmtUsd(income.total)} · доля стратегий`
+      ? `С комиссией ${fmtUsd(income.total)} · доля стратегий`
       : "Нет прибыльных сделок за период";
   }
   const expenseTotalEl = $("pnl-expense-total");
   if (expenseTotalEl) {
     expenseTotalEl.textContent = expense.total
-      ? `Сумма ${fmtUsd(expense.total)} · доля стратегий`
+      ? `С комиссией ${fmtUsd(expense.total)} · доля стратегий`
       : "Нет убыточных сделок за период";
   }
 
@@ -5404,9 +5640,10 @@ function renderPnlDashboard(data) {
   if (statusEl) {
     const periodLabel = statsPeriodLabel(pnlDashPeriod, pnlDashDateFrom, pnlDashDateTo);
     const sideLabel = tradeSideLabel(pnlDashSide);
+    const feeNote = totalFees > 0 ? ` · комиссия ${feeRateLabel()} ${fmtUsd(totalFees)}` : "";
     statusEl.textContent =
       totalClosed > 0
-        ? `Закрытых операций: ${totalClosed} · ${sideLabel} · период: ${periodLabel}`
+        ? `Закрытых операций: ${totalClosed} · ${sideLabel} · период: ${periodLabel} · PnL с комиссией ${feeRateLabel()}${feeNote}`
         : `Нет закрытых операций · ${sideLabel} · период: ${periodLabel}`;
   }
 }
@@ -5481,6 +5718,7 @@ function setPnlDashSide(side) {
 
 function setRatingAccountMode(mode) {
   ratingAccountMode = ["live", "demo", "all"].includes(mode) ? mode : "all";
+  ratingPage = 1;
   document.querySelectorAll(".rating-mode").forEach((btn) => {
     btn.classList.toggle("is-active", (btn.dataset.ratingMode || "all") === ratingAccountMode);
   });
@@ -5539,10 +5777,15 @@ let ratingTf = "5m";
 let ratingScope = "strategies"; // strategies | pairs | days | matrix
 let ratingBot = "all";
 let ratingSide = "all"; // all | long | short
+let ratingInv = "all"; // all | inv | plain
 let ratingUserFilter = ""; // "" = all accounts (admin only)
+let ratingPairQuery = ""; // client filter on «Рейтинг пар»
 let ratingDataCache = {}; // key: `${scope}:${user||"all"}:${tf}:${bot}:${side}`
 let ratingSortKey = "pnl";
 let ratingSortDesc = true;
+let ratingPage = 1;
+const RATING_PAGE_SIZE = 50;
+const RATING_PAIR_FETCH_LIMIT = 5000;
 const ratingExpandedPairs = new Set(); // also used for expanded weekdays in «По дням недели»
 const RATING_WEEKDAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const RATING_WEEKDAY_SHORT = {
@@ -5566,10 +5809,12 @@ const RATING_DEFAULT_THEAD = `<tr>
 </tr>`;
 
 function ratingCacheKey(scope = ratingScope, user = ratingUserFilter) {
-  return `${scope}:${user || "all"}:${ratingTf}:${ratingBot}:${ratingSide}:${ratingAccountMode}:${ratingDateFrom}:${ratingDateTo}`;
+  return `${scope}:${user || "all"}:${ratingTf}:${ratingBot}:${ratingSide}:${ratingInv}:${ratingAccountMode}:${ratingDateFrom}:${ratingDateTo}`;
 }
 
 function ratingBotLabel() {
+  if (ratingBot === "koly") return KOLY_STATS_LABEL;
+  if (ratingBot === "spot") return SPOT_STATS_LABEL;
   return "";
 }
 
@@ -5622,6 +5867,10 @@ function syncRatingUserFilterVisibility() {
 }
 
 function hideMainViewsForOverlay() {
+  $("forecast-view")?.classList.add("hidden");
+  $("forecast-view")?.setAttribute("aria-hidden", "true");
+  $("screeners-view")?.classList.add("hidden");
+  $("screeners-view")?.setAttribute("aria-hidden", "true");
   $("changelog-view")?.classList.add("hidden");
   $("logs-view")?.classList.add("hidden");
   $("settings-view")?.classList.add("hidden");
@@ -5657,10 +5906,480 @@ function closeRating() {
   $("dashboard-view")?.classList.remove("hidden");
 }
 
+const forecastSelected = new Set();
+
+function userMayForecast() {
+  return userMayUseBlock("strategy") || userMayUseBlock("test_strategies");
+}
+
+function forecastPrice(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  const abs = Math.abs(n);
+  const digits = abs >= 100 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : 8;
+  return n.toLocaleString("ru-RU", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+function forecastStakePct(ratio) {
+  const n = Number(ratio);
+  if (!Number.isFinite(n)) return "—";
+  const pct = Math.abs(n) * 100;
+  const sign = n < 0 ? "−" : "+";
+  return `${sign}${pct.toLocaleString("ru-RU", { maximumFractionDigits: 1 })}%`;
+}
+
+function forecastWhen(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return "";
+  return new Date(n).toLocaleString("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function forecastSideWord(side) {
+  return side === "short" ? "шорт" : "лонг";
+}
+
+function forecastBarsAgo(bars) {
+  const n = Math.abs(Number(bars) || 0);
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  let word = "свечей";
+  if (mod10 === 1 && mod100 !== 11) word = "свечу";
+  else if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) word = "свечи";
+  return `${n} ${word} назад (${n * 5} мин)`;
+}
+
+function forecastRowText(row) {
+  const side = forecastSideWord(row.side);
+  if (row.action === "enter") {
+    return `Входить сейчас в ${side} по ${forecastPrice(row.entry)}. Выходить по стопу ${forecastPrice(row.stop)} или тейку ${forecastPrice(row.take)} (SL ${forecastStakePct(row.sl_stake)} / TP ${forecastStakePct(row.tp_stake)} по марже, плечо 3×). Пока цена между этими уровнями — держать.`;
+  }
+  if (row.reason === "stale") {
+    return `Не входить. Сигнал в ${side} был ${forecastBarsAgo(row.stale_bars)} — окно входа уже закрыто.`;
+  }
+  if (row.reason === "both_sides") return "Не входить: на одной свече и лонг, и шорт.";
+  if (row.reason === "exit_same_bar") {
+    return `Не входить: вместе с входом в ${side} стратегия уже даёт выход.`;
+  }
+  if (row.reason === "error") return `Не входить: не удалось посчитать сигнал. ${row.error || ""}`.trim();
+  return "Не входить: на последней закрытой свече условий входа нет.";
+}
+
+function renderForecastStrategies() {
+  const box = $("forecast-strategies");
+  if (!box) return;
+  const list = strategyCatalog || [];
+  if (!list.length) {
+    box.innerHTML = `<p class="muted">Список стратегий ещё не загружен.</p>`;
+    return;
+  }
+  box.innerHTML = list
+    .map((s) => {
+      const id = escapeHtml(s.id);
+      const checked = forecastSelected.has(s.id) ? " checked" : "";
+      return `<label class="forecast-strat"><input type="checkbox" value="${id}"${checked} /><span>${escapeHtml(strategyCatalogLabel(s))}</span></label>`;
+    })
+    .join("");
+}
+
+function fillForecastPairs() {
+  const list = $("forecast-pairs");
+  if (!list) return;
+  const seen = new Set();
+  const pairs = [];
+  const push = (pair) => {
+    const text = String(pair || "").trim();
+    if (!text || seen.has(text)) return;
+    seen.add(text);
+    pairs.push(text);
+  };
+  Object.values(strategyPairsMap || {}).forEach((rows) => {
+    (rows || []).forEach(push);
+  });
+  ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"].forEach(push);
+  pairs.sort();
+  list.innerHTML = pairs.map((pair) => `<option value="${escapeHtml(pair)}"></option>`).join("");
+}
+
+function forecastRowsSorted(rows) {
+  const rank = (row) => (row.action === "enter" ? 0 : row.reason === "stale" ? 1 : 2);
+  return [...(rows || [])].sort((a, b) => rank(a) - rank(b));
+}
+
+function forecastCard(row) {
+  const name = escapeHtml(row.name || row.id);
+  const on = row.action === "enter";
+  const side = row.side === "short" ? "short" : row.side === "long" ? "long" : "";
+  const pill = on
+    ? `<span class="forecast-pill is-${side}">${side === "short" ? "Шорт" : "Лонг"}</span>`
+    : `<span class="forecast-pill">Нет входа</span>`;
+  const levels = on
+    ? `<div class="forecast-levels">
+        <div class="forecast-level"><span>Вход</span><strong>${escapeHtml(forecastPrice(row.entry))}</strong></div>
+        <div class="forecast-level"><span>Стоп</span><strong class="neg">${escapeHtml(forecastPrice(row.stop))}</strong></div>
+        <div class="forecast-level"><span>Тейк</span><strong class="pos">${escapeHtml(forecastPrice(row.take))}</strong></div>
+      </div>
+      <p class="forecast-note">SL ${escapeHtml(forecastStakePct(row.sl_stake))} / TP ${escapeHtml(forecastStakePct(row.tp_stake))} по марже, плечо 3×. Держать, пока цена между стопом и тейком.</p>`
+    : `<p class="forecast-note">${escapeHtml(forecastRowText(row))}</p>`;
+  return `<article class="forecast-card ${on ? `is-enter is-${side}` : "is-skip"}">
+    <header class="forecast-card-head"><h3>${name}</h3>${pill}</header>
+    ${levels}
+  </article>`;
+}
+
+function renderForecastResult(data) {
+  const host = $("forecast-result");
+  if (!host) return;
+  const rows = forecastRowsSorted(data.rows);
+  const enter = data.verdict === "enter";
+  const side = forecastSideWord(data.side);
+  let headline = "Не входить";
+  let summary = "На последней закрытой свече ни одна выбранная стратегия не даёт вход.";
+  if (data.conflict) {
+    const longs = rows.filter((row) => row.action === "enter" && row.side === "long").map((row) => row.name);
+    const shorts = rows.filter((row) => row.action === "enter" && row.side === "short").map((row) => row.name);
+    summary = `Лонг: ${longs.join(", ") || "—"}. Шорт: ${shorts.join(", ") || "—"}. Стороны противоречат друг другу.`;
+  } else if (enter) {
+    headline = `Входить в ${side}`;
+    const names = rows.filter((row) => row.action === "enter").map((row) => row.name);
+    const quiet = rows.filter((row) => row.action !== "enter").length;
+    summary = `Вход по: ${names.join(", ")}.`;
+    if (quiet) summary += ` Ниже — ${quiet} без входа.`;
+  }
+  const when = forecastWhen(data.candle_close_ms);
+  const meta = `${escapeHtml(data.pair || "")} · свеча закрылась ${escapeHtml(when)} · цена ${escapeHtml(forecastPrice(data.price))}`;
+  const exitNote = enter
+    ? `<p class="forecast-exit">Выход — по стопу или тейку той стратегии, по которой входите. Уровни разных стратегий не смешивать.</p>`
+    : "";
+  host.innerHTML = `
+    <section class="forecast-verdict ${enter ? "is-enter" : "is-skip"} ${data.side === "short" ? "is-short" : data.side === "long" ? "is-long" : ""}">
+      <p class="forecast-kicker">${meta}</p>
+      <h2 class="forecast-headline">${escapeHtml(headline)}</h2>
+      <p class="forecast-summary">${escapeHtml(summary)}</p>
+      ${exitNote}
+    </section>
+    <div class="forecast-rows">${rows.map(forecastCard).join("")}</div>`;
+}
+
+function openForecast() {
+  if (!userMayForecast()) return;
+  closeMobileMenu();
+  hideMainViewsForOverlay();
+  const view = $("forecast-view");
+  view?.classList.remove("hidden");
+  view?.setAttribute("aria-hidden", "false");
+  const ready = strategyCatalog?.length
+    ? Promise.resolve()
+    : pairConfigApi("/strategies")
+        .then((data) => syncEnabledFromPayload(data))
+        .catch(() => {});
+  ready.finally(() => {
+    renderForecastStrategies();
+    fillForecastPairs();
+  });
+}
+
+function closeForecast() {
+  $("forecast-view")?.classList.add("hidden");
+  $("forecast-view")?.setAttribute("aria-hidden", "true");
+  $("dashboard-view")?.classList.remove("hidden");
+}
+
+let screenerKolyMode = "all";
+let screenerKolyData = null;
+
+function screenerPct(value, signed) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  const text = (Math.abs(n) * 100).toLocaleString("ru-RU", { maximumFractionDigits: 1 });
+  if (!signed) return `${text}%`;
+  return `${n > 0 ? "+" : n < 0 ? "−" : ""}${text}%`;
+}
+
+function screenerPx(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  const digits = n >= 1000 ? 2 : n >= 1 ? 4 : 6;
+  return n.toLocaleString("ru-RU", { maximumFractionDigits: digits });
+}
+
+function screenerTurnover(value) {
+  const n = Number(value) || 0;
+  if (n >= 1e9) return `$${(n / 1e9).toFixed(1)}B`;
+  if (n >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
+  return `$${Math.round(n / 1e3)}K`;
+}
+
+function screenerWhen(iso) {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return "";
+  return dt.toLocaleString("ru-RU", {
+    timeZone: "Europe/Moscow",
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function kolyVisibleHits(data) {
+  const rows = data?.hits || [];
+  const cap = Number(data?.max_retrace_hold);
+  const maxRetrace = Number.isFinite(cap) ? cap : 0.08;
+  const filtered = screenerKolyMode === "hold"
+    ? rows.filter((hit) => Number(hit.retrace) <= maxRetrace)
+    : rows;
+  return filtered.slice(0, 30);
+}
+
+function kolyRetraceLabel(retrace) {
+  const n = Number(retrace);
+  if (!Number.isFinite(n) || n <= 0.08) return "у хая";
+  if (n >= 1) return "ниже базы";
+  return `откат ${Math.round(n * 100)}%`;
+}
+
+function kolyShadeColor(candles, i, from) {
+  const candle = candles[i];
+  const open = Number(candle[1]);
+  const close = Number(candle[4]);
+  const last = i === candles.length - 1;
+  if (last && open > 0 && close < open) return [248, 113, 113];
+  const back = Math.max(from, i - 4);
+  const prev = Number(candles[back][4]);
+  const hours = Math.max((i - back) * 0.25, 0.25);
+  const rate = prev > 0 ? (close - prev) / prev / hours : 0;
+  if (rate >= 0.03) return [52, 211, 153];
+  if (rate > 0) return [240, 180, 41];
+  return [248, 113, 113];
+}
+
+function drawKolyShade(ctx, candles, hit, x, cw, pad, plotH) {
+  if (!candles.length) return;
+  const rawFrom = Number.isFinite(hit.start_i) ? hit.start_i : hit.impulse_i;
+  const from = Math.max(0, Math.min(candles.length - 1, Math.round(Number.isFinite(rawFrom) ? rawFrom : 0)));
+  const to = candles.length - 1;
+  const x0 = x(from) - cw * 0.5;
+  const x1 = x(to) + cw * 0.5;
+  const grad = ctx.createLinearGradient(x0, 0, Math.max(x0 + 1, x1), 0);
+  const span = Math.max(1, to - from);
+  for (let i = from; i <= to; i += 1) {
+    const [r, g, b] = kolyShadeColor(candles, i, from);
+    grad.addColorStop((i - from) / span, `rgba(${r}, ${g}, ${b}, 0.36)`);
+  }
+  ctx.fillStyle = grad;
+  ctx.fillRect(x0, pad.t, Math.max(2, x1 - x0), plotH);
+}
+
+function drawKolyChart(canvas, hit) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 320;
+  const narrow = w < 560;
+  const h = narrow ? 180 : 240;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const candles = hit.candles || [];
+  const pad = narrow
+    ? { l: 46, r: 4, t: 8, b: 6 }
+    : { l: 58, r: 12, t: 12, b: 22 };
+  const plotH = h - pad.t - pad.b;
+  let mn = Infinity;
+  let mx = -Infinity;
+  candles.forEach((c) => {
+    mn = Math.min(mn, c[3]);
+    mx = Math.max(mx, c[2]);
+  });
+  if (!Number.isFinite(mn) || !Number.isFinite(mx) || mx <= mn) {
+    mn = 0;
+    mx = 1;
+  }
+  const span = mx - mn;
+  mn -= span * 0.08;
+  mx += span * 0.08;
+  const n = Math.max(candles.length, 1);
+  const cw = (w - pad.l - pad.r) / n;
+  const x = (i) => pad.l + (i + 0.5) * cw;
+  const y = (p) => pad.t + ((mx - p) / (mx - mn)) * plotH;
+  ctx.clearRect(0, 0, w, h);
+  drawKolyShade(ctx, candles, hit, x, cw, pad, plotH);
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.18)";
+  ctx.lineWidth = 1;
+  ctx.font = narrow ? "10px Segoe UI, sans-serif" : "11px Segoe UI, sans-serif";
+  ctx.fillStyle = "#8ea0b5";
+  ctx.textAlign = "right";
+  for (let g = 0; g <= 3; g += 1) {
+    const p = mn + ((mx - mn) * g) / 3;
+    const yy = y(p);
+    ctx.beginPath();
+    ctx.moveTo(pad.l, yy);
+    ctx.lineTo(w - pad.r, yy);
+    ctx.stroke();
+    ctx.fillText(screenerPx(p), pad.l - 6, yy + 4);
+  }
+  candles.forEach((c, i) => {
+    const up = c[4] >= c[1];
+    ctx.strokeStyle = up ? "#34d399" : "#f87171";
+    ctx.fillStyle = up ? "#34d399" : "#f87171";
+    const cx = x(i);
+    ctx.beginPath();
+    ctx.moveTo(cx, y(c[2]));
+    ctx.lineTo(cx, y(c[3]));
+    ctx.stroke();
+    const top = y(Math.max(c[1], c[4]));
+    const bot = y(Math.min(c[1], c[4]));
+    ctx.fillRect(cx - Math.max(1, cw * 0.32), top, Math.max(1.5, cw * 0.64), Math.max(1, bot - top));
+  });
+  const mark = (i, color) => {
+    if (!Number.isFinite(i)) return;
+    ctx.strokeStyle = color;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x(i), pad.t);
+    ctx.lineTo(x(i), pad.t + plotH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  };
+  mark(hit.start_i, "#7eb6ff");
+  mark(hit.peak_i, "#f0b429");
+}
+
+function renderKolyScreen() {
+  const host = $("screeners-list");
+  const status = $("screeners-status");
+  const data = screenerKolyData;
+  if (!host || !data) return;
+  const hits = kolyVisibleHits(data);
+  const when = screenerWhen(data.generated_at);
+  const mode = screenerKolyMode === "hold" ? "без отката" : "с откатом";
+  if (status) {
+    status.textContent = `${data.scanned || 0} пар · ${hits.length} на экране · ${mode}${when ? ` · ${when} MSK` : ""}${data.cached ? " · из кэша" : ""}`;
+  }
+  if (!hits.length) {
+    host.innerHTML = `<p class="muted">Сейчас нет колов ${mode === "без отката" ? "у хая" : "по этому порогу"}.</p>`;
+    return;
+  }
+  host.innerHTML = hits
+    .map((hit) => {
+      const vol = Number(hit.vol_ratio) > 0 ? `объём x${Number(hit.vol_ratio).toFixed(1)}` : "объём н/д";
+      return `<article class="screener-card">
+        <div class="screener-card-head">
+          <h3 class="screener-symbol">${escapeHtml(hit.symbol)}</h3>
+          <div class="screener-gain">${screenerPct(hit.gain, true)}</div>
+        </div>
+        <div class="screener-meta">
+          <span>от базы ${Number(hit.hours).toLocaleString("ru-RU", { maximumFractionDigits: 1 })} ч</span>
+          <span>разгон ${Number(hit.impulse).toLocaleString("ru-RU", { maximumFractionDigits: 1 })} ч</span>
+          <span>${screenerPct(hit.speed, true)} / ч</span>
+          <span>закрытием ${screenerPct(hit.held, true)}</span>
+          <span class="screener-state">${kolyRetraceLabel(hit.retrace)}</span>
+          <span>оборот ${screenerTurnover(hit.turnover)}</span>
+          <span>24ч ${screenerPct(hit.chg24, true)}</span>
+          <span>${vol}</span>
+        </div>
+        <canvas></canvas>
+        <p class="screener-note">Фон до текущей цены: зелёный — резкий рост, жёлтый — плавный, красный — свеча вниз. Синий пунктир — база ${screenerPx(hit.base)}, жёлтый — хай ${screenerPx(hit.peak)}.</p>
+      </article>`;
+    })
+    .join("");
+  host.querySelectorAll(".screener-card").forEach((card, i) => {
+    drawKolyChart(card.querySelector("canvas"), hits[i]);
+  });
+}
+
+function openScreeners() {
+  closeMobileMenu();
+  hideMainViewsForOverlay();
+  const view = $("screeners-view");
+  view?.classList.remove("hidden");
+  view?.setAttribute("aria-hidden", "false");
+  loadScreeners(false);
+}
+
+function closeScreeners() {
+  $("screeners-view")?.classList.add("hidden");
+  $("screeners-view")?.setAttribute("aria-hidden", "true");
+  $("dashboard-view")?.classList.remove("hidden");
+}
+
+async function loadScreeners(force) {
+  const host = $("screeners-list");
+  const status = $("screeners-status");
+  if (!screenerKolyData && host) host.innerHTML = "";
+  if (status) status.textContent = force || !screenerKolyData
+    ? "Смотрю 15-минутки Bybit. Первый проход около 15 секунд."
+    : status.textContent;
+  try {
+    const q = force ? "/screeners/koly?refresh=1" : "/screeners/koly";
+    screenerKolyData = await pairConfigApi(q);
+    renderKolyScreen();
+  } catch (exc) {
+    if (status) status.textContent = "";
+    if (host) host.innerHTML = `<p class="error">${escapeHtml(exc?.message || "Не удалось загрузить скринер")}</p>`;
+  }
+}
+
+async function runForecast(event) {
+  event?.preventDefault();
+  const err = $("forecast-error");
+  const btn = $("forecast-run-btn");
+  const pair = ($("forecast-pair")?.value || "").trim();
+  const ids = [...forecastSelected];
+  if (err) {
+    err.textContent = "";
+    err.classList.add("hidden");
+  }
+  if (!pair) {
+    if (err) {
+      err.textContent = "Укажите пару.";
+      err.classList.remove("hidden");
+    }
+    return;
+  }
+  if (!ids.length) {
+    if (err) {
+      err.textContent = "Выберите хотя бы одну стратегию.";
+      err.classList.remove("hidden");
+    }
+    return;
+  }
+  if (btn) btn.disabled = true;
+  const host = $("forecast-result");
+  if (host) host.innerHTML = `<p class="muted">Считаю последнюю закрытую свечу…</p>`;
+  try {
+    const q = `/forecast?pair=${encodeURIComponent(pair)}&strategies=${encodeURIComponent(ids.join(","))}`;
+    const data = await pairConfigApi(q);
+    renderForecastResult(data);
+  } catch (exc) {
+    if (host) host.innerHTML = "";
+    let message = exc?.message || "не удалось посчитать прогноз";
+    try {
+      const parsed = JSON.parse(message);
+      if (parsed?.error) message = parsed.error;
+    } catch (_e) {
+      if (message.startsWith("<") || message.length > 240) {
+        message = "Не удалось посчитать прогноз.";
+      }
+    }
+    if (err) {
+      err.textContent = message;
+      err.classList.remove("hidden");
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 function setRatingPeriod(period) {
   ratingPeriod = normalizeStatsPeriod(period);
   ratingDateFrom = "";
   ratingDateTo = "";
+  ratingPage = 1;
   updateRatingFilterUi();
   loadRating(true);
 }
@@ -5668,6 +6387,7 @@ function setRatingPeriod(period) {
 function applyRatingDateRange() {
   ratingDateFrom = $("rating-date-from")?.value || "";
   ratingDateTo = $("rating-date-to")?.value || "";
+  ratingPage = 1;
   updateRatingFilterUi();
   loadRating(true);
 }
@@ -5676,6 +6396,7 @@ function setRatingTf(tf) {
   const next = tf === "1h" ? "1h" : "5m";
   if (ratingTf === next) return;
   ratingTf = next;
+  ratingPage = 1;
   ratingExpandedPairs.clear();
   updateRatingFilterUi();
   loadRating(false);
@@ -5694,6 +6415,7 @@ function setRatingScope(scope) {
             : "strategies";
   if (ratingScope === next) return;
   ratingScope = next;
+  ratingPage = 1;
   ratingExpandedPairs.clear();
   if (next === "days") {
     ratingSortKey = "weekday_order";
@@ -5716,6 +6438,28 @@ function setRatingScope(scope) {
 function setRatingBot(_bot) {
   if (ratingBot === "all") return;
   ratingBot = "all";
+  ratingPage = 1;
+  ratingExpandedPairs.clear();
+  updateRatingFilterUi();
+  loadRating(false);
+}
+
+function ratingInvLabel(kind) {
+  if (kind === "inv") return "Инвертированные";
+  if (kind === "plain") return "Обычные";
+  return "Все";
+}
+
+function normalizeRatingInv(kind) {
+  if (kind === "inv" || kind === "plain") return kind;
+  return "all";
+}
+
+function setRatingInv(kind) {
+  const next = normalizeRatingInv(kind);
+  if (ratingInv === next) return;
+  ratingInv = next;
+  ratingPage = 1;
   ratingExpandedPairs.clear();
   updateRatingFilterUi();
   loadRating(false);
@@ -5725,6 +6469,7 @@ function setRatingSide(side) {
   const next = normalizeTradeSide(side);
   if (ratingSide === next) return;
   ratingSide = next;
+  ratingPage = 1;
   ratingExpandedPairs.clear();
   updateRatingFilterUi();
   loadRating(false);
@@ -5734,6 +6479,7 @@ function setRatingUserFilter(userId) {
   const next = String(userId || "");
   if (ratingUserFilter === next) return;
   ratingUserFilter = next;
+  ratingPage = 1;
   ratingExpandedPairs.clear();
   updateRatingFilterUi();
   loadRating(true);
@@ -5801,8 +6547,30 @@ function updateRatingFilterUi() {
   document.querySelectorAll(".rating-side").forEach((btn) => {
     btn.classList.toggle("is-active", (btn.dataset.ratingSide || "all") === ratingSide);
   });
+  document.querySelectorAll(".rating-inv").forEach((btn) => {
+    btn.classList.toggle("is-active", (btn.dataset.ratingInv || "all") === ratingInv);
+  });
+  document.querySelectorAll(".rating-mode").forEach((btn) => {
+    btn.classList.toggle("is-active", (btn.dataset.ratingMode || "all") === ratingAccountMode);
+  });
   const sel = $("rating-user-filter");
-  if (sel && sel.value !== ratingUserFilter) sel.value = ratingUserFilter;
+  if (sel) {
+    if (sel.value !== ratingUserFilter) sel.value = ratingUserFilter;
+    sel.classList.toggle("is-active", Boolean(ratingUserFilter));
+  }
+  const pairSearchWrap = $("rating-pair-search-wrap");
+  if (pairSearchWrap) pairSearchWrap.classList.toggle("hidden", !isPairs);
+  if (!isPairs) {
+    const pager = $("rating-pagination");
+    if (pager) {
+      pager.classList.add("hidden");
+      pager.hidden = true;
+    }
+  }
+  const pairSearch = $("rating-pair-search");
+  if (pairSearch && document.activeElement !== pairSearch && pairSearch.value !== ratingPairQuery) {
+    pairSearch.value = ratingPairQuery;
+  }
 
   const title = $("rating-title");
   const subtitle = $("rating-subtitle");
@@ -5832,6 +6600,7 @@ function updateRatingFilterUi() {
     const botLabel = ratingBotLabel();
     if (botLabel) subtitle.textContent += ` · ${botLabel}`;
     if (ratingSide !== "all") subtitle.textContent += ` · ${tradeSideLabel(ratingSide)}`;
+    if (ratingInv !== "all") subtitle.textContent += ` · ${ratingInvLabel(ratingInv)}`;
   }
 
   const labelTh = $("rating-col-label");
@@ -5853,6 +6622,22 @@ function updateRatingFilterUi() {
     th.dataset.labelBase = base;
     th.textContent = active ? `${base} ${ratingSortDesc ? "▼" : "▲"}` : base;
   });
+}
+
+function ratingPairHaystack(row) {
+  return [row?.pair, row?.label, row?.pair_base, row?.symbol]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function ratingRowMatchesPairQuery(row, query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return true;
+  const hay = ratingPairHaystack(row).toLowerCase();
+  if (hay.includes(q)) return true;
+  const compact = (s) => s.replace(/[^a-z0-9а-яё]/gi, "");
+  const qc = compact(q);
+  return qc.length > 0 && compact(hay).includes(qc);
 }
 
 function ratingSortValue(row, key) {
@@ -5912,6 +6697,7 @@ function setRatingSort(key) {
     if (key === "day" || key === "weekday_order") ratingSortDesc = false;
     else ratingSortDesc = key !== "label";
   }
+  ratingPage = 1;
   const cached = ratingDataCache[ratingCacheKey()];
   if (cached) renderRating(cached);
   else loadRating(false);
@@ -6037,9 +6823,10 @@ function bindRatingCopyButtons(root) {
   });
 }
 
-function renderRatingDetailRows(groupId, details) {
+function renderRatingDetailRows(groupId, details, extraClass = "") {
+  const rowCls = extraClass ? ` ${extraClass}` : "";
   if (!Array.isArray(details) || !details.length) {
-    return `<tr class="rating-detail-row" data-pair="${escapeHtml(groupId)}">
+    return `<tr class="rating-detail-row${rowCls}" data-pair="${escapeHtml(groupId)}">
       <td></td>
       <td colspan="7" class="muted rating-detail-empty">Нет детализации</td>
     </tr>`;
@@ -6048,7 +6835,7 @@ function renderRatingDetailRows(groupId, details) {
     .map((d) => {
       const m = ratingMetricCells(d);
       const bot = escapeHtml(d.bot_label || d.bot || "");
-      return `<tr class="rating-detail-row ${d.inverted ? "is-inverted" : ""}" data-pair="${escapeHtml(groupId)}">
+      return `<tr class="rating-detail-row${rowCls} ${d.inverted ? "is-inverted" : ""}" data-pair="${escapeHtml(groupId)}">
         <td class="rating-detail-pad"></td>
         <td class="rating-detail-label">
           <span class="rating-detail-strategy">${ratingNameCellHtml(d)}</span>
@@ -6056,6 +6843,33 @@ function renderRatingDetailRows(groupId, details) {
         </td>
         ${m.cells}
       </tr>`;
+    })
+    .join("");
+}
+
+/** Both types under one pair, only for «Рейтинг пар» + тип «Все». */
+function ratingPairKinds(row) {
+  if (ratingScope !== "pairs" || ratingInv !== "all") return [];
+  const kinds = Array.isArray(row?.kinds) ? row.kinds.filter((k) => Number(k?.trades) > 0) : [];
+  return kinds.length > 1 ? kinds : [];
+}
+
+function renderRatingKindRows(groupId, kinds, expanded) {
+  return kinds
+    .map((k) => {
+      const m = ratingMetricCells(k);
+      const label = k.inverted ? "Инвертированные" : "Обычные";
+      const details =
+        expanded && Array.isArray(k.details)
+          ? renderRatingDetailRows(groupId, k.details, "is-under-kind")
+          : "";
+      return `<tr class="rating-kind-row ${k.inverted ? "is-inverted" : ""}" data-pair="${escapeHtml(groupId)}" tabindex="0" role="button" aria-label="${escapeHtml(label)}">
+        <td class="rating-detail-pad"></td>
+        <td class="rating-kind-label">
+          <span class="rating-kind-name">${escapeHtml(label)}</span>
+        </td>
+        ${m.cells}
+      </tr>${details}`;
     })
     .join("");
 }
@@ -6104,7 +6918,7 @@ function renderRatingMatrix(data, rows) {
 
 function renderRating(data) {
   updateRatingFilterUi();
-  const rows = sortedRatingRows(data);
+  const sorted = sortedRatingRows(data);
   const body = $("rating-table-body");
   const status = $("rating-status");
   const summary = $("rating-summary");
@@ -6114,13 +6928,34 @@ function renderRating(data) {
   const isDays = ratingScope === "days";
   const isMatrix = ratingScope === "matrix";
   const expandable = isPairs || isDays || isStratPairs;
+  const pairQuery = isPairs ? ratingPairQuery.trim() : "";
+  let rows = sorted;
+  if (isPairs) {
+    const ranked = sorted.map((r, i) => ({ ...r, _place: i + 1 }));
+    rows = pairQuery ? ranked.filter((r) => ratingRowMatchesPairQuery(r, pairQuery)) : ranked;
+  }
+  const pairCountEl = $("rating-pair-search-count");
+  if (pairCountEl) {
+    pairCountEl.textContent =
+      isPairs && pairQuery ? `${rows.length} из ${sorted.length}` : "";
+  }
+  if (isPairs) {
+    const pageCount = Math.max(1, Math.ceil(rows.length / RATING_PAGE_SIZE) || 1);
+    if (ratingPage > pageCount) ratingPage = pageCount;
+    if (ratingPage < 1) ratingPage = 1;
+  }
+  const pageRows = isPairs
+    ? rows.slice((ratingPage - 1) * RATING_PAGE_SIZE, ratingPage * RATING_PAGE_SIZE)
+    : rows;
 
   if (isMatrix) {
     renderRatingMatrix(data, rows);
-  } else if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="8" class="stats-history-empty">Нет закрытых сделок за период</td></tr>`;
+  } else if (!pageRows.length) {
+    body.innerHTML = pairQuery
+      ? `<tr><td colspan="8" class="stats-history-empty">Нет пар по запросу «${escapeHtml(pairQuery)}»</td></tr>`
+      : `<tr><td colspan="8" class="stats-history-empty">Нет закрытых сделок за период</td></tr>`;
   } else if (!expandable) {
-    body.innerHTML = rows
+    body.innerHTML = pageRows
       .map((r, idx) => {
         const m = ratingMetricCells(r);
         const place = idx + 1;
@@ -6135,10 +6970,10 @@ function renderRating(data) {
       .join("");
     bindRatingCopyButtons(body);
   } else {
-    body.innerHTML = rows
+    body.innerHTML = pageRows
       .map((r, idx) => {
         const m = ratingMetricCells(r);
-        const place = idx + 1;
+        const place = r._place || idx + 1;
         const placeCls =
           place === 1 ? "is-gold" : place === 2 ? "is-silver" : place === 3 ? "is-bronze" : "";
         const groupId = isDays
@@ -6154,6 +6989,8 @@ function renderRating(data) {
           : ratingInvLabelHtml(r, { preferBase: true });
         const expanded = ratingExpandedPairs.has(groupId);
         const details = Array.isArray(r.details) ? r.details : [];
+        const kinds = isPairs ? ratingPairKinds(r) : [];
+        const mixed = kinds.length > 1;
         const chevron = expanded ? "▾" : "▸";
         const pairsTotal = Number(r.pairs_total || details.length);
         const meta = isDays
@@ -6162,8 +6999,10 @@ function renderRating(data) {
             ? pairsTotal > details.length
               ? `топ ${details.length} из ${pairsTotal}`
               : `${details.length} пар`
-            : `${details.length} ист.`;
-        const main = `<tr class="rating-row rating-pair-row ${placeCls} ${expanded ? "is-expanded" : ""} ${!isDays && r.inverted ? "is-inverted" : ""}" data-pair="${escapeHtml(groupId)}" tabindex="0" role="button" aria-expanded="${expanded ? "true" : "false"}">
+            : mixed
+              ? "обычные + инв"
+              : `${details.length} ист.`;
+        const main = `<tr class="rating-row rating-pair-row ${placeCls} ${expanded ? "is-expanded" : ""} ${mixed ? "is-mixed" : ""} ${!isDays && !mixed && r.inverted ? "is-inverted" : ""}" data-pair="${escapeHtml(groupId)}" tabindex="0" role="button" aria-expanded="${expanded ? "true" : "false"}">
           <td class="rating-place"><span class="rating-place-badge">${place}</span></td>
           <td class="rating-strategy rating-pair-label">
             <span class="rating-expand-icon" aria-hidden="true">${chevron}</span>
@@ -6172,11 +7011,12 @@ function renderRating(data) {
           </td>
           ${m.cells}
         </tr>`;
+        if (mixed) return main + renderRatingKindRows(groupId, kinds, expanded);
         return expanded ? main + renderRatingDetailRows(groupId, details) : main;
       })
       .join("");
 
-    body.querySelectorAll(".rating-pair-row").forEach((tr) => {
+    body.querySelectorAll(".rating-pair-row, .rating-kind-row").forEach((tr) => {
       const pairId = tr.dataset.pair || "";
       const toggle = () => toggleRatingPairExpand(pairId);
       tr.addEventListener("click", toggle);
@@ -6192,12 +7032,16 @@ function renderRating(data) {
 
   const periodLabel = statsPeriodLabel(ratingPeriod, ratingDateFrom, ratingDateTo);
   const users = data?.users ?? 0;
-  const trades = data?.trades_total ?? 0;
+  const trades = pairQuery
+    ? rows.reduce((sum, r) => sum + (Number(r.trades) || 0), 0)
+    : data?.trades_total ?? 0;
   const entityLabel = isDays ? "Дней недели" : isPairs ? "Пар" : "Стратегий";
   const entityCount = isDays
     ? data?.days_total ?? rows.length
     : isPairs
-      ? data?.pairs_total ?? rows.length
+      ? pairQuery
+        ? `${rows.length} из ${sorted.length}`
+        : data?.pairs_total ?? rows.length
       : data?.strategies_total ?? rows.length;
   if (summary) {
     const accountChip = data?.user_label
@@ -6209,6 +7053,7 @@ function renderRating(data) {
       <div class="rating-chip"><span>Сделок</span><strong>${trades}</strong></div>
       ${accountChip}
       <div class="rating-chip"><span>Сторона</span><strong>${escapeHtml(tradeSideLabel(ratingSide))}</strong></div>
+      <div class="rating-chip"><span>Тип</span><strong>${escapeHtml(ratingInvLabel(ratingInv))}</strong></div>
     `;
   }
   if (status) {
@@ -6219,9 +7064,46 @@ function renderRating(data) {
         : isStratPairs
           ? "Клик по стратегии — топ пар по чистому PnL · комиссия 0.1%×2"
           : isPairs
-            ? "Клик по паре — стратегии и боты · PnL с комиссией 0.1%×2 · Убытки = сумма минусов · Чистый PnL = итог"
+            ? ratingInv === "all"
+              ? "Тип «Все»: в паре сразу обычные и инвертированные · клик — стратегии · комиссия 0.1%×2"
+              : "Только выбранный тип, пары отдельно · клик по паре — стратегии · комиссия 0.1%×2"
             : "Клик по заголовку — сортировка · PnL с комиссией 0.1%×2 · Убытки = сумма минусов · Чистый PnL = итог";
+    if (isPairs && pairQuery) {
+      status.textContent += ` · поиск «${pairQuery}»: ${rows.length} из ${sorted.length}`;
+    }
   }
+  renderRatingPagination(isPairs ? rows.length : 0);
+}
+
+function renderRatingPagination(total) {
+  const el = $("rating-pagination");
+  const info = $("rating-page-info");
+  const prev = $("rating-page-prev");
+  const next = $("rating-page-next");
+  if (!el || !info) return;
+  const show = ratingScope === "pairs" && total > RATING_PAGE_SIZE;
+  el.classList.toggle("hidden", !show);
+  el.hidden = !show;
+  if (!show) return;
+  const pages = Math.max(1, Math.ceil(total / RATING_PAGE_SIZE));
+  if (ratingPage > pages) ratingPage = pages;
+  if (ratingPage < 1) ratingPage = 1;
+  const from = (ratingPage - 1) * RATING_PAGE_SIZE + 1;
+  const to = Math.min(ratingPage * RATING_PAGE_SIZE, total);
+  info.textContent = `${from}–${to} из ${total} · стр. ${ratingPage}/${pages}`;
+  if (prev) prev.disabled = ratingPage <= 1;
+  if (next) next.disabled = ratingPage >= pages;
+}
+
+function setRatingPage(page) {
+  const next = Math.max(1, Number(page) || 1);
+  if (next === ratingPage) return;
+  ratingPage = next;
+  const cached = ratingDataCache[ratingCacheKey()];
+  if (cached) renderRating(cached);
+  const wrap = document.querySelector("#rating-view .rating-table-wrap");
+  if (wrap) wrap.scrollTop = 0;
+  wrap?.scrollIntoView?.({ block: "start" });
 }
 
 async function loadRating(force) {
@@ -6243,6 +7125,7 @@ async function loadRating(force) {
       (cached.tf || "5m") === tf &&
       (cached.user_filter || "") === (user || "") &&
       normalizeTradeSide(cached.side || "all") === ratingSide &&
+      normalizeRatingInv(cached.inv || "all") === ratingInv &&
       (cached.account_mode || "all") === ratingAccountMode
     ) {
       renderRating(cached);
@@ -6251,7 +7134,7 @@ async function loadRating(force) {
     const params = new URLSearchParams({
       period: ratingPeriod,
       tf,
-      limit: scope === "days" ? "7" : "100",
+      limit: scope === "days" ? "7" : scope === "pairs" ? String(RATING_PAIR_FETCH_LIMIT) : "100",
       account_mode: ratingAccountMode || "all",
     });
     if (ratingDateFrom) params.set("from", ratingDateFrom);
@@ -6259,6 +7142,7 @@ async function loadRating(force) {
     if (user) params.set("user", user);
     if (ratingBot && ratingBot !== "all") params.set("bot", ratingBot);
     if (ratingSide && ratingSide !== "all") params.set("side", ratingSide);
+    if (ratingInv && ratingInv !== "all") params.set("inv", ratingInv);
     const endpoint =
       scope === "pairs"
         ? `/pair-rating?${params}`
@@ -6310,6 +7194,11 @@ function bindRatingControls() {
     btn.dataset.bound = "1";
     btn.addEventListener("click", () => setRatingSide(btn.dataset.ratingSide || "all"));
   });
+  document.querySelectorAll(".rating-inv").forEach((btn) => {
+    if (btn.dataset.bound) return;
+    btn.dataset.bound = "1";
+    btn.addEventListener("click", () => setRatingInv(btn.dataset.ratingInv || "all"));
+  });
   document.querySelectorAll(".rating-scope").forEach((btn) => {
     if (btn.dataset.bound) return;
     btn.dataset.bound = "1";
@@ -6325,13 +7214,32 @@ function bindRatingControls() {
     userSel.dataset.bound = "1";
     userSel.addEventListener("change", () => setRatingUserFilter(userSel.value || ""));
   }
+  const pairSearch = $("rating-pair-search");
+  if (pairSearch && !pairSearch.dataset.bound) {
+    pairSearch.dataset.bound = "1";
+    const applyPairQuery = () => {
+      const next = pairSearch.value || "";
+      if (next === ratingPairQuery) return;
+      ratingPairQuery = next;
+      ratingPage = 1;
+      const cached = ratingDataCache[ratingCacheKey()];
+      if (cached) renderRating(cached);
+      else updateRatingFilterUi();
+    };
+    pairSearch.addEventListener("input", applyPairQuery);
+    pairSearch.addEventListener("search", applyPairQuery);
+  }
   $("rating-back-btn")?.addEventListener("click", closeRating);
   $("rating-refresh-btn")?.addEventListener("click", () => loadRating(true));
+  $("rating-page-prev")?.addEventListener("click", () => setRatingPage(ratingPage - 1));
+  $("rating-page-next")?.addEventListener("click", () => setRatingPage(ratingPage + 1));
 }
 
 function addClosedTradeToRow(row, trade) {
   // Stats / PnL-dashboard: net of fixed Bybit fee (0.1% × 2). Rating uses same on API.
-  const p = closedTradePnlNet(trade).abs;
+  const net = closedTradePnlNet(trade);
+  const p = net.abs;
+  row.fees = (row.fees || 0) + (Number(net.fees) || 0);
   row.closed = (row.closed || 0) + 1;
   if (p > 0) {
     row.wins += 1;
@@ -6344,10 +7252,14 @@ function addClosedTradeToRow(row, trade) {
   }
 }
 
+function feeRateLabel() {
+  return `${(BYBIT_TAKER_FEE_RATE * 100).toFixed(1)}%×2`;
+}
+
 function updateStatsPeriodUi() {
   const custom = Boolean(statsDateFrom || statsDateTo);
-  document.querySelectorAll(".stats-period-btn").forEach((btn) => {
-    const active = !custom && (btn.dataset.period || "all") === statsPeriod;
+  document.querySelectorAll(".stats-period-btn[data-period]").forEach((btn) => {
+    const active = !custom && btn.dataset.period === statsPeriod;
     btn.classList.toggle("is-active", active);
   });
   syncDateInputs("stats-date-from", "stats-date-to", statsDateFrom, statsDateTo);
@@ -6360,7 +7272,7 @@ function updateStatsModalChrome() {
   if (titleEl) titleEl.textContent = meta.title;
   if (noteEl) {
     const periodLabel = statsPeriodLabel(statsPeriod, statsDateFrom, statsDateTo);
-    noteEl.textContent = `${meta.note} Период: ${periodLabel}.`;
+    noteEl.textContent = `${meta.note} Период: ${periodLabel}. Прибыль и потери — с комиссией ${feeRateLabel()}.`;
   }
   updateStatsPeriodUi();
 }
@@ -6377,8 +7289,9 @@ function renderStatsModal(data) {
   const gridFiltered = filterClosedTrades(data.gridTrades, statsPeriod, statsDateFrom, statsDateTo);
   const bybitFiltered = filterBybitHistory(data.bybitHistory, statsPeriod, statsDateFrom, statsDateTo);
 
+  const spotFiltered = filterClosedTrades(data.spotTrades, statsPeriod, statsDateFrom, statsDateTo);
   const rows = filterStatsRows(
-    buildStatsRows(finderFiltered, stratFiltered, gridFiltered, bybitFiltered, catalog),
+    buildStatsRows(finderFiltered, stratFiltered, gridFiltered, bybitFiltered, catalog, spotFiltered),
     statsScope,
     catalog
   );
@@ -6391,6 +7304,7 @@ function renderStatsModal(data) {
 
   let totalProfit = 0;
   let totalLoss = 0;
+  let totalFees = 0;
   let totalWins = 0;
   let totalLosses = 0;
   let totalFlat = 0;
@@ -6398,6 +7312,7 @@ function renderStatsModal(data) {
   for (const r of rows) {
     totalProfit += r.profit;
     totalLoss += r.loss;
+    totalFees += r.fees || 0;
     totalWins += r.wins;
     totalLosses += r.losses;
     totalFlat += r.flat || 0;
@@ -6413,15 +7328,15 @@ function renderStatsModal(data) {
   summaryEl.innerHTML = `
     ${warnHtml}
     <div class="stats-kpi stats-kpi-income">
-      <span>Прибыль</span>
+      <span>Прибыль с комиссией</span>
       <strong class="pos">${fmtUsd(totalProfit)}</strong>
     </div>
     <div class="stats-kpi stats-kpi-expense">
-      <span>Потери</span>
+      <span>Потери с комиссией</span>
       <strong class="neg">${fmtUsd(totalLoss)}</strong>
     </div>
     <div class="stats-kpi stats-kpi-net">
-      <span>Итого</span>
+      <span>Итого с комиссией</span>
       <strong class="${pnlClass(net)}">${fmtUsdSigned(net)}</strong>
     </div>
     <div class="stats-kpi stats-kpi-ratio">
@@ -6455,9 +7370,11 @@ function renderStatsModal(data) {
 
   if (footEl) {
     const flatNote = totalFlat ? ` (в т.ч. ${totalFlat} с нулевым PnL)` : "";
+    const feeNote =
+      totalFees > 0 ? ` Комиссия ${feeRateLabel()}: ${fmtUsd(totalFees)}.` : "";
     footEl.textContent =
       closedCount > 0
-        ? `Закрытых операций за период: ${closedCount}${flatNote}. Учитываются все сделки из БД, включая выключенные стратегии.`
+        ? `Закрытых операций за период: ${closedCount}${flatNote}. Прибыль и потери — после комиссии ${feeRateLabel()}.${feeNote} Учитываются все сделки из БД, включая выключенные стратегии.`
         : "Нет закрытых операций за выбранный период.";
   }
 
@@ -6517,6 +7434,7 @@ async function fetchStatsData(_tradeLimit = CLOSED_TRADES_FETCH_LIMIT, { force =
     stratTrades: data.strategy || [],
     gridTrades: data.grid || [],
     bybitHistory: data.bybit_history || [],
+    spotTrades: data.spot || [],
     catalog: data.strategies || strategyCatalog,
     openSummary: data.open_summary || null,
     loadErrors: [],
@@ -6679,7 +7597,7 @@ function bindPanelStatsButtons() {
 }
 
 function bindStatsPeriodButtons() {
-  document.querySelectorAll(".stats-period-btn").forEach((btn) => {
+  document.querySelectorAll(".stats-period-btn[data-period]").forEach((btn) => {
     if (btn.dataset.bound) return;
     btn.dataset.bound = "1";
     btn.addEventListener("click", () => {
@@ -6958,6 +7876,11 @@ function syncStrategyRiskFromPayload(data) {
   if (risk.time_close_loss_enabled != null) strategyRisk.time_close_loss_enabled = !!risk.time_close_loss_enabled;
   if (risk.time_close_loss_minutes != null) strategyRisk.time_close_loss_minutes = Number(risk.time_close_loss_minutes);
   if (risk.time_close_loss_tp_pct != null) strategyRisk.time_close_loss_tp_pct = Number(risk.time_close_loss_tp_pct);
+  if (risk.scale_in_enabled != null) strategyRisk.scale_in_enabled = !!risk.scale_in_enabled;
+  if (risk.scale_in_loss_pct != null) strategyRisk.scale_in_loss_pct = Number(risk.scale_in_loss_pct);
+  if (risk.scale_in_repeats != null) strategyRisk.scale_in_repeats = Number(risk.scale_in_repeats);
+  if (risk.balance_cap_enabled != null) strategyRisk.balance_cap_enabled = !!risk.balance_cap_enabled;
+  if (risk.balance_cap_amount != null) strategyRisk.balance_cap_amount = Number(risk.balance_cap_amount);
 }
 
 function syncTestSettingsFromPayload(data) {
@@ -6988,6 +7911,11 @@ function syncTestSettingsFromPayload(data) {
   if (ts.time_close_loss_enabled != null) testSettings.time_close_loss_enabled = !!ts.time_close_loss_enabled;
   if (ts.time_close_loss_minutes != null) testSettings.time_close_loss_minutes = Number(ts.time_close_loss_minutes);
   if (ts.time_close_loss_tp_pct != null) testSettings.time_close_loss_tp_pct = Number(ts.time_close_loss_tp_pct);
+  if (ts.scale_in_enabled != null) testSettings.scale_in_enabled = !!ts.scale_in_enabled;
+  if (ts.scale_in_loss_pct != null) testSettings.scale_in_loss_pct = Number(ts.scale_in_loss_pct);
+  if (ts.scale_in_repeats != null) testSettings.scale_in_repeats = Number(ts.scale_in_repeats);
+  if (ts.balance_cap_enabled != null) testSettings.balance_cap_enabled = !!ts.balance_cap_enabled;
+  if (ts.balance_cap_amount != null) testSettings.balance_cap_amount = Number(ts.balance_cap_amount);
   applyPinnedTestSettings();
   // Main and test pools are separate — never overwrite «Открыто (основные)» with test max.
   updateMaxTradesHint();
@@ -7004,7 +7932,13 @@ function strategyRiskSummaryText() {
   const timeCloseLoss = strategyRisk.time_close_loss_enabled
     ? ` · убыток ${strategyRisk.time_close_loss_minutes} мин (>${strategyRisk.time_close_loss_tp_pct}%)`
     : "";
-  return `SL −${sl}% · TP +${tp}%${hedge}${timeClose}${timeCloseLoss}`;
+  const scaleIn = strategyRisk.scale_in_enabled
+    ? ` · докупка −${strategyRisk.scale_in_loss_pct}% ×${strategyRisk.scale_in_repeats}`
+    : "";
+  const balanceCap = strategyRisk.balance_cap_enabled
+    ? ` · бюджет ${strategyRisk.balance_cap_amount} USDT`
+    : "";
+  return `SL −${sl}% · TP +${tp}%${hedge}${timeClose}${timeCloseLoss}${scaleIn}${balanceCap}`;
 }
 
 function setSettingsSummary(id, text) {
@@ -7045,9 +7979,15 @@ function updateBotSettingsSummaries() {
   const tTimeCloseLoss = testSettings.time_close_loss_enabled
     ? ` · убыток ${testSettings.time_close_loss_minutes} мин (>${testSettings.time_close_loss_tp_pct}%)`
     : "";
+  const tScaleIn = testSettings.scale_in_enabled
+    ? ` · докупка −${testSettings.scale_in_loss_pct}% ×${testSettings.scale_in_repeats}`
+    : "";
+  const tBalanceCap = testSettings.balance_cap_enabled
+    ? ` · бюджет ${testSettings.balance_cap_amount} USDT`
+    : "";
   setSettingsSummary(
     "test-strategy-settings-summary",
-    `макс ${testSettings.max_open_trades} · stake ${testSettings.stake_amount} USDT${tRisk ? ` · ${tRisk}` : ""}${tTimeClose}${tTimeCloseLoss} · развернуть`
+    `макс ${testSettings.max_open_trades} · stake ${testSettings.stake_amount} USDT${tRisk ? ` · ${tRisk}` : ""}${tTimeClose}${tTimeCloseLoss}${tScaleIn}${tBalanceCap} · развернуть`
   );
   const grid = BOTS.grid;
   setSettingsSummary(
@@ -7519,24 +8459,160 @@ function whitelistSummaryText(pairs, bot) {
   return `${pairs.length} пар · развернуть`;
 }
 
+function ruCount(n, one, few, many) {
+  const n10 = n % 10;
+  const n100 = n % 100;
+  if (n10 === 1 && n100 !== 11) return `${n} ${one}`;
+  if (n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14)) return `${n} ${few}`;
+  return `${n} ${many}`;
+}
+
+function strategyPairBookSummary(book) {
+  const white = book?.white?.length || 0;
+  const black = book?.black?.length || 0;
+  if (!white && !black) return "пусто · развернуть";
+  return `${ruCount(white, "белая", "белые", "белых")} · ${ruCount(black, "черная", "черные", "черных")} · развернуть`;
+}
+
+function strategyListsLocked() {
+  return settingsReadonly || demoMirrorAdmin || !isAdminUser();
+}
+
+function renderPairTagGroup(pairs, listKind) {
+  const locked = strategyListsLocked();
+  const toList = listKind === "black" ? "white" : "black";
+  const moveTitle = toList === "black" ? "В черный список" : "В белый список";
+  if (!pairs.length) return `<p class="pair-book-empty">Пока пусто</p>`;
+  return `<div class="pair-book-tags">${pairs
+    .map((pair) => {
+      const label = escapeHtml(pairBaseLabel(pair));
+      const full = escapeHtml(pair);
+      const move = locked
+        ? ""
+        : `<button type="button" class="pair-tag-move" data-pair-move="${toList}" data-pair="${full}" title="${moveTitle}" aria-label="${moveTitle}: ${label}">×</button>`;
+      return `<span class="pair-tag${listKind === "black" ? " pair-tag-black" : ""}" title="${full}"><span class="pair-tag-name">${label}</span>${move}</span>`;
+    })
+    .join("")}</div>`;
+}
+
+function renderStrategyPairBook() {
+  const book = strategyPairBook || { white: [], black: [] };
+  const locked = strategyListsLocked();
+  const signature = `${locked ? 1 : 0}|${(book.white || []).join("\n")}|${(book.black || []).join("\n")}`;
+  if (signature === strategyPairBookPaint && document.getElementById("strategy-pairs")?.childElementCount) {
+    return;
+  }
+  const draft = document.querySelector("[data-pair-book-input]")?.value || "";
+  const form = locked
+    ? ""
+    : `<form class="pair-book-add" data-pair-book-form>
+        <input type="text" data-pair-book-input placeholder="BTC или BTC/USDT:USDT" autocomplete="off" />
+        <button type="submit" class="btn btn-sm" data-pair-add="white">В белый</button>
+        <button type="submit" class="btn btn-sm" data-pair-add="black">В черный</button>
+        <p class="pair-book-note">Сделки идут только по белому списку. В черный пара уходит из белого, и наоборот.</p>
+      </form>`;
+  const html = `
+    ${form}
+    <div class="pair-book-block">
+      <div class="pair-book-label">Белый список</div>
+      ${renderPairTagGroup(book.white || [], "white")}
+    </div>
+    <div class="pair-book-block">
+      <div class="pair-book-label">Черный список</div>
+      ${renderPairTagGroup(book.black || [], "black")}
+    </div>`;
+  const summary = strategyPairBookSummary(book);
+  ["strategy-pairs", "test-strategy-pairs", "htf1h-pairs"].forEach((id) => {
+    const el = $(id);
+    if (el) el.innerHTML = html;
+    const sum = $(`${id}-summary`);
+    if (sum) sum.textContent = summary;
+  });
+  strategyPairBookPaint = signature;
+  if (draft) {
+    document.querySelectorAll("[data-pair-book-input]").forEach((el) => {
+      el.value = draft;
+    });
+  }
+}
+
+function rememberStrategyLists(white, black, source) {
+  const whitePairs = (white || []).filter(Boolean);
+  const whiteSet = new Set(whitePairs);
+  strategyPairBook = {
+    white: whitePairs,
+    black: (black || []).filter((pair) => pair && !whiteSet.has(pair)),
+    source,
+    ts: Date.now(),
+  };
+  renderStrategyPairBook();
+}
+
+async function moveStrategyPair(rawPair, list) {
+  const pair = String(rawPair || "").trim();
+  if (!pair || strategyPairMoveBusy || strategyListsLocked()) return;
+  strategyPairMoveBusy = true;
+  try {
+    const data = await pairConfigApi("/pairs", "POST", {
+      action: "strategy_list",
+      pair,
+      list,
+    });
+    rememberStrategyLists(data.whitelist || [], data.blacklist || [], "edit");
+    document.querySelectorAll("[data-pair-book-input]").forEach((el) => {
+      el.value = "";
+    });
+    if (data.reload_error) {
+      showToast("Список сохранён, сигнал-движок не перечитал конфиг", "warn");
+    }
+  } catch (err) {
+    showToast(formatApiError(err?.message || err), "error");
+  } finally {
+    strategyPairMoveBusy = false;
+  }
+}
+
+document.addEventListener("click", (event) => {
+  const btn = event.target?.closest?.("[data-pair-move]");
+  if (!btn || btn.disabled) return;
+  moveStrategyPair(btn.dataset.pair, btn.dataset.pairMove);
+});
+
+document.addEventListener("submit", (event) => {
+  const form = event.target?.closest?.("[data-pair-book-form]");
+  if (!form) return;
+  event.preventDefault();
+  const input = form.querySelector("[data-pair-book-input]");
+  const list = event.submitter?.dataset?.pairAdd || "white";
+  moveStrategyPair(input?.value, list);
+});
+
 function renderWhitelist(bot, whitelist) {
   // null/undefined = skip (keep last rendered pairs during refresh)
   if (whitelist == null) return;
   const pairs = whitelist?.whitelist || [];
+  if (bot === "strategy") {
+    const keepEdited =
+      strategyPairBook &&
+      (strategyPairBook.source === "db" ||
+        (strategyPairBook.source === "edit" && Date.now() - strategyPairBook.ts < 15000));
+    if (!keepEdited) {
+      const white = pairs.filter(Boolean);
+      const whiteSet = new Set(white);
+      strategyPairBook = {
+        white,
+        black: (strategyPairBook?.black || []).filter((pair) => pair && !whiteSet.has(pair)),
+        source: "live",
+        ts: Date.now(),
+      };
+    }
+    renderStrategyPairBook();
+    return;
+  }
   const el = $(BOTS[bot].pairsEl);
   if (el) el.textContent = pairs.join(", ") || "—";
   const summary = $(`${bot}-pairs-summary`);
   if (summary) summary.textContent = whitelistSummaryText(pairs, bot);
-  if (bot === "strategy") {
-    const testEl = $("test-strategy-pairs");
-    if (testEl) testEl.textContent = pairs.join(", ") || "—";
-    const testSummary = $("test-strategy-pairs-summary");
-    if (testSummary) testSummary.textContent = whitelistSummaryText(pairs);
-    const htfEl = $("htf1h-pairs");
-    if (htfEl) htfEl.textContent = pairs.join(", ") || "—";
-    const htfSummary = $("htf1h-pairs-summary");
-    if (htfSummary) htfSummary.textContent = whitelistSummaryText(pairs);
-  }
 }
 
 function trainedRiskHint(id) {
@@ -8091,24 +9167,28 @@ function positionMlConfidenceMenu(wrap, menu) {
   }
 }
 
-function pickerMenu(wrap, wrapAttr, menuAttr) {
-  const id = wrap.getAttribute(wrapAttr);
-  const local = wrap.querySelector(`[${menuAttr}]`);
-  if (local) return local;
-  if (!id || typeof CSS === "undefined" || !CSS.escape) return null;
-  return document.querySelector(`[${menuAttr}="${CSS.escape(id)}"]`);
+function pickerMenus(id, menuAttr) {
+  // The same strategy row is rendered in more than one panel, so several menus
+  // share an id. The open menu is moved to document.body; querySelector would
+  // return the closed copy that is still earlier in the page and leave the
+  // visible list hanging.
+  if (!id || typeof CSS === "undefined" || !CSS.escape) return [];
+  return Array.from(document.querySelectorAll(`[${menuAttr}="${CSS.escape(id)}"]`));
+}
+
+function hidePickerMenus(menus) {
+  for (const menu of menus) {
+    menu.hidden = true;
+    resetMlConfidenceMenuPosition(menu);
+  }
 }
 
 function closeAllMlConfidenceMenus(exceptId) {
   document.querySelectorAll("[data-strategy-ml-confidence-wrap]").forEach((wrap) => {
     const id = wrap.getAttribute("data-strategy-ml-confidence-wrap");
     if (exceptId && id === exceptId) return;
-    const menu = pickerMenu(wrap, "data-strategy-ml-confidence-wrap", "data-strategy-ml-confidence-menu");
+    hidePickerMenus(pickerMenus(id, "data-strategy-ml-confidence-menu"));
     const btn = wrap.querySelector("[data-strategy-ml-confidence-btn]");
-    if (menu) {
-      menu.hidden = true;
-      resetMlConfidenceMenuPosition(menu);
-    }
     if (btn) btn.setAttribute("aria-expanded", "false");
     wrap.classList.remove("is-open");
   });
@@ -8118,36 +9198,24 @@ function closeAllMlConfidenceMenus(exceptId) {
       ? String(exceptId).slice("__bulk_".length)
       : null;
     if (exceptKey && key === exceptKey) return;
-    const menu = pickerMenu(wrap, "data-ml-conf-bulk-wrap", "data-ml-conf-bulk-menu");
+    hidePickerMenus(pickerMenus(key, "data-ml-conf-bulk-menu"));
     const btn = wrap.querySelector("[data-ml-conf-bulk-btn]");
-    if (menu) {
-      menu.hidden = true;
-      resetMlConfidenceMenuPosition(menu);
-    }
     if (btn) btn.setAttribute("aria-expanded", "false");
     wrap.classList.remove("is-open");
   });
   document.querySelectorAll("[data-strategy-entry-side-wrap]").forEach((wrap) => {
     const id = wrap.getAttribute("data-strategy-entry-side-wrap");
     if (exceptId && exceptId === `entry:${id}`) return;
-    const menu = pickerMenu(wrap, "data-strategy-entry-side-wrap", "data-strategy-entry-side-menu");
+    hidePickerMenus(pickerMenus(id, "data-strategy-entry-side-menu"));
     const btn = wrap.querySelector("[data-strategy-entry-side-btn]");
-    if (menu) {
-      menu.hidden = true;
-      resetMlConfidenceMenuPosition(menu);
-    }
     if (btn) btn.setAttribute("aria-expanded", "false");
     wrap.classList.remove("is-open");
   });
   document.querySelectorAll("[data-strategy-sltp-wrap]").forEach((wrap) => {
     const id = wrap.getAttribute("data-strategy-sltp-wrap");
     if (exceptId && id === exceptId) return;
-    const menu = pickerMenu(wrap, "data-strategy-sltp-wrap", "data-strategy-sltp-menu");
+    hidePickerMenus(pickerMenus(id, "data-strategy-sltp-menu"));
     const btn = wrap.querySelector("[data-strategy-sltp-btn]");
-    if (menu) {
-      menu.hidden = true;
-      resetMlConfidenceMenuPosition(menu);
-    }
     if (btn) btn.setAttribute("aria-expanded", "false");
     wrap.classList.remove("is-open");
   });
@@ -8230,7 +9298,7 @@ function renderStrategySltpControl(id) {
   return `<div class="strategy-htf-sltp">${picker("sl", "Стоп")}${picker("tp", "Тейк")}</div>`;
 }
 
-function renderStrategyTogglesInto(container, { testGroup = false, group = "" } = {}) {
+function renderStrategyTogglesInto(container, { testGroup = false, group = "", spotList = false } = {}) {
   if (!container) return;
   bindMlConfidenceMenusOnce();
   const panelGroup = group || (testGroup ? "test" : "main");
@@ -8257,11 +9325,13 @@ function renderStrategyTogglesInto(container, { testGroup = false, group = "" } 
         <span class="strategy-invert-slider" aria-hidden="true"></span>
       </label>`;
       const descHint = s.desc ? uiHintHtml(escapeHtml(s.desc)) : "";
+      const spotOn = spotList ? spotStrategyOn(s.id) : !!enabledStrategies[s.id];
+      const enableAttr = spotList ? `data-spot-strategy="${s.id}"` : `data-strategy="${s.id}"`;
       return `
     <li class="strategy-toggle-item${invertedStrategies[s.id] ? " is-inverted" : ""}${trainOn ? " is-trained-risk" : ""}">
       <div class="strategy-toggle-main">
         <label class="strategy-toggle-label">
-          <input type="checkbox" data-strategy="${s.id}" ${enabledStrategies[s.id] ? "checked" : ""} ${settingsReadonly || demoMirrorAdmin ? "disabled" : ""} />
+          <input type="checkbox" ${enableAttr} ${spotOn ? "checked" : ""} ${settingsReadonly || demoMirrorAdmin ? "disabled" : ""} />
           <span class="strategy-toggle-text">
             <span class="strategy-toggle-title-row">
               <strong>${strategyCatalogLabel(s)}${invertedStrategies[s.id] ? ' <span class="strategy-inv-badge">инв</span>' : ""}${entrySideStrategies[s.id] === "long" ? ' <span class="strategy-side-badge is-long">лонг</span>' : entrySideStrategies[s.id] === "short" ? ' <span class="strategy-side-badge is-short">шорт</span>' : ""} <span class="strategy-ml-badge">ML ${mlConfidencePct(s.id)}%</span></strong>
@@ -8385,7 +9455,7 @@ function renderStrategyTogglesInto(container, { testGroup = false, group = "" } 
     });
   });
 
-  container.querySelectorAll('input[data-strategy]').forEach((cb) => {
+  if (!spotList) container.querySelectorAll("input[data-strategy]").forEach((cb) => {
     cb.addEventListener("change", async () => {
       const id = cb.dataset.strategy;
       const next = cb.checked;
@@ -8606,7 +9676,9 @@ function renderStrategyTogglesInto(container, { testGroup = false, group = "" } 
       ev.stopPropagation();
       const key = btn.getAttribute("data-strategy-sltp-btn");
       const wrap = btn.closest("[data-strategy-sltp-wrap]");
-      const menu = wrap?.querySelector("[data-strategy-sltp-menu]");
+      const menu = pickerMenus(key, "data-strategy-sltp-menu").find(
+        (el) => el._pickerHome === wrap || wrap?.contains(el)
+      );
       if (!menu) return;
       const willOpen = menu.hidden;
       closeAllMlConfidenceMenus(willOpen ? key : null);
@@ -8633,6 +9705,11 @@ function renderStrategyTogglesInto(container, { testGroup = false, group = "" } 
         tp: key === "tp" ? value : htfSltpValue(id, "tp"),
       };
       htfSltp[id] = next;
+      const openMenu = opt.closest("[data-strategy-sltp-menu]");
+      if (openMenu) {
+        openMenu.hidden = true;
+        resetMlConfidenceMenuPosition(openMenu);
+      }
       closeAllMlConfidenceMenus();
       try {
         const data = await pairConfigApi("/pairs", "POST", {
@@ -8661,6 +9738,7 @@ function renderStrategyToggles() {
   renderStrategyTogglesInto($("strategy-panel-toggles"), { testGroup: false });
   renderStrategyTogglesInto($("test-strategy-panel-toggles"), { testGroup: true });
   renderStrategyTogglesInto($("htf1h-panel-toggles"), { group: "htf1h" });
+  renderSpotStrategies();
 }
 
 async function refreshStrategyEnabled() {
@@ -8690,6 +9768,16 @@ async function setStrategyRisk(stoplossPct, takeProfitPct) {
 async function setStrategyTimeClose(patch) {
   const data = await pairConfigApi("/pairs", "POST", {
     action: "set_strategy_time_close",
+    ...patch,
+  });
+  syncStrategyRiskFromPayload(data);
+  updateStrategyDisplay();
+  return data;
+}
+
+async function setStrategyRiskBudget(patch) {
+  const data = await pairConfigApi("/pairs", "POST", {
+    action: "set_strategy_risk_budget",
     ...patch,
   });
   syncStrategyRiskFromPayload(data);
@@ -8748,6 +9836,11 @@ function renderStrategyRiskControls() {
     bindStrategyTimeClose(tcEl);
     tcEl.querySelectorAll("input, button").forEach((el) => { el.disabled = locked; });
   }
+  renderRiskBudgetPanel($("strategy-risk-budget-panel"), strategyRisk, {
+    prefix: "strategy",
+    saveFn: setStrategyRiskBudget,
+    locked,
+  });
   updateBotSettingsSummaries();
 }
 
@@ -8785,7 +9878,7 @@ function renderTimeCloseLegHtml({
 
 function renderStrategyTimeCloseHtml() {
   const hint = uiHintHtml(
-    "Таймер считается от открытия каждой сделки отдельно. После указанного времени сделка закрывается, пока прибыль строго выше порога — в том числе если порог пройден позже дедлайна. Сделки с разным временем входа не закрываются вместе. «Закрытие убытков» — то же для убытка (по умолчанию выкл). PnL до комиссии. Обычные SL/TP работают независимо."
+    "Таймер считается от открытия каждой сделки отдельно. После указанного времени сделка закрывается, пока прибыль строго выше порога — в том числе если порог пройден позже дедлайна. Порог прибыли считается от цены первого входа: при достижении закрывается вся позиция, вместе с докупками. Сделки с разным временем входа не закрываются вместе. «Закрытие убытков» — то же для убытка (по умолчанию выкл). PnL до комиссии. Обычные SL/TP работают независимо."
   );
   return `
     <div class="strategy-risk-bar-inner strategy-time-close-stack">
@@ -8858,6 +9951,146 @@ function bindTimeCloseLeg(container, { prefix, kind, saveFn, enabledKey, minutes
   };
 }
 
+function renderRiskBudgetHtml(prefix, settings) {
+  const scaleHint = uiHintHtml(
+    "Когда убыток сделки (тот же процент, что у SL: до комиссии, с учётом плеча) доходит до указанного уровня, бот докупает ещё одну такую же ставку. Средняя цена сдвигается, и стоп пересчитывается от неё: процент SL тот же, цена стопа новая. Тейк-профит и порог прибыли по времени остаются от цены первого входа: при достижении закрывается вся позиция, вместе с докупками. Так повторяется указанное число раз. Если цена уже за стопом и за уровнем докупки, бот сначала докупает и ставит стоп заново."
+  );
+  const capHint = uiHintHtml(
+    "Сумма, выделенная на ставки этого блока на этом счёте. Новая сделка не откроется, если вместе с уже открытыми она больше лимита. При включённом распределении рисков в лимит входит резерв на все докупки открытых сделок и новой сделки."
+  );
+  const loss = Number(settings.scale_in_loss_pct);
+  const repeats = Number(settings.scale_in_repeats);
+  const amount = Number(settings.balance_cap_amount);
+  return `
+    <div class="strategy-risk-bar-inner strategy-time-close-stack">
+      <div class="numeric-setting strategy-risk-setting strategy-time-close-leg" data-${prefix}-scale-in>
+        <span class="strategy-time-close-leg-title">Распределение рисков ${scaleHint}</span>
+        <label class="strategy-dual-hedge-label" title="Распределение рисков: включить">
+          <input type="checkbox" class="${prefix}-scale-in-cb" ${settings.scale_in_enabled ? "checked" : ""} />
+          <span class="strategy-dual-hedge-title-text"><strong>Вкл</strong></span>
+        </label>
+        <label class="strategy-risk-field">
+          <span class="muted">% убытков при которых докупать</span>
+          <input type="number" class="numeric-setting-input ${prefix}-scale-in-loss" min="${SCALE_IN_LOSS_MIN}" max="${SCALE_IN_LOSS_MAX}" step="0.1" value="${loss}" inputmode="decimal" aria-label="% убытков при которых докупать" />
+          <span class="numeric-setting-suffix">%</span>
+        </label>
+        <label class="strategy-risk-field">
+          <span class="muted">Кол-во раз повторять</span>
+          <input type="number" class="numeric-setting-input ${prefix}-scale-in-repeats" min="${SCALE_IN_REPEATS_MIN}" max="${SCALE_IN_REPEATS_MAX}" step="1" value="${repeats}" inputmode="numeric" aria-label="Кол-во раз повторять" />
+        </label>
+        <button type="button" class="btn btn-sm primary numeric-setting-save" data-risk-budget="scale">Сохранить</button>
+      </div>
+      <div class="numeric-setting strategy-risk-setting strategy-time-close-leg" data-${prefix}-balance-cap>
+        <span class="strategy-time-close-leg-title">Ограничение по балансу ${capHint}</span>
+        <label class="strategy-dual-hedge-label" title="Ограничение по балансу: включить">
+          <input type="checkbox" class="${prefix}-balance-cap-cb" ${settings.balance_cap_enabled ? "checked" : ""} />
+          <span class="strategy-dual-hedge-title-text"><strong>Вкл</strong></span>
+        </label>
+        <label class="strategy-risk-field">
+          <span class="muted">Сумма</span>
+          <input type="number" class="numeric-setting-input strategy-budget-amount ${prefix}-balance-cap-amount" min="${BALANCE_CAP_MIN}" max="${BALANCE_CAP_MAX}" step="1" value="${amount}" inputmode="decimal" aria-label="Сумма, выделенная на торговлю, USDT" />
+          <span class="numeric-setting-suffix">USDT</span>
+        </label>
+        <button type="button" class="btn btn-sm primary numeric-setting-save" data-risk-budget="cap">Сохранить</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderRiskBudgetPanel(panel, settings, { prefix, saveFn, locked }) {
+  if (!panel) return;
+  const sig = [
+    settings.scale_in_enabled,
+    settings.scale_in_loss_pct,
+    settings.scale_in_repeats,
+    settings.balance_cap_enabled,
+    settings.balance_cap_amount,
+    locked,
+  ].join("|");
+  if (panel.dataset.settingsSig === sig || panel.contains(document.activeElement)) return;
+  panel.innerHTML = renderRiskBudgetHtml(prefix, settings);
+  panel.dataset.settingsSig = sig;
+  bindRiskBudgetPanel(panel, { prefix, saveFn });
+  panel.querySelectorAll("input, button").forEach((el) => { el.disabled = !!locked; });
+}
+
+function bindRiskBudgetPanel(panel, { prefix, saveFn }) {
+  const scale = panel.querySelector(`[data-${prefix}-scale-in]`);
+  const cap = panel.querySelector(`[data-${prefix}-balance-cap]`);
+  if (scale) bindScaleInLeg(scale, { prefix, saveFn });
+  if (cap) bindBalanceCapLeg(cap, { prefix, saveFn });
+}
+
+function bindScaleInLeg(container, { prefix, saveFn }) {
+  const cb = container.querySelector(`.${prefix}-scale-in-cb`);
+  const lossInput = container.querySelector(`.${prefix}-scale-in-loss`);
+  const repeatsInput = container.querySelector(`.${prefix}-scale-in-repeats`);
+  const btn = container.querySelector(".numeric-setting-save");
+  if (!cb || !lossInput || !repeatsInput || !btn) return;
+  const save = async () => {
+    const loss = Number(lossInput.value);
+    const repeats = Number(repeatsInput.value);
+    if (!Number.isFinite(loss) || loss < SCALE_IN_LOSS_MIN || loss > SCALE_IN_LOSS_MAX) {
+      showToast(`Убыток для докупки: от ${SCALE_IN_LOSS_MIN}% до ${SCALE_IN_LOSS_MAX}%`, "warn");
+      return;
+    }
+    if (!Number.isInteger(repeats) || repeats < SCALE_IN_REPEATS_MIN || repeats > SCALE_IN_REPEATS_MAX) {
+      showToast(`Повторы: от ${SCALE_IN_REPEATS_MIN} до ${SCALE_IN_REPEATS_MAX}`, "warn");
+      return;
+    }
+    btn.disabled = true;
+    try {
+      await saveFn({
+        scale_in_enabled: cb.checked,
+        scale_in_loss_pct: loss,
+        scale_in_repeats: repeats,
+      });
+    } catch (e) {
+      if (e.message === "auth") logout();
+      else showToast(formatApiError(e.message), "error");
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  btn.onclick = save;
+  cb.onchange = save;
+  lossInput.onkeydown = (e) => { if (e.key === "Enter") save(); };
+  repeatsInput.onkeydown = (e) => { if (e.key === "Enter") save(); };
+}
+
+function bindBalanceCapLeg(container, { prefix, saveFn }) {
+  const cb = container.querySelector(`.${prefix}-balance-cap-cb`);
+  const amountInput = container.querySelector(`.${prefix}-balance-cap-amount`);
+  const btn = container.querySelector(".numeric-setting-save");
+  if (!cb || !amountInput || !btn) return;
+  const save = async () => {
+    const amount = Number(amountInput.value);
+    if (!Number.isFinite(amount) || amount < 0 || amount > BALANCE_CAP_MAX) {
+      showToast(`Сумма: от 0 до ${BALANCE_CAP_MAX} USDT`, "warn");
+      return;
+    }
+    if (cb.checked && amount < BALANCE_CAP_MIN) {
+      showToast(`Для включения укажите сумму от ${BALANCE_CAP_MIN} USDT`, "warn");
+      return;
+    }
+    btn.disabled = true;
+    try {
+      await saveFn({
+        balance_cap_enabled: cb.checked,
+        balance_cap_amount: amount,
+      });
+    } catch (e) {
+      if (e.message === "auth") logout();
+      else showToast(formatApiError(e.message), "error");
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  btn.onclick = save;
+  cb.onchange = save;
+  amountInput.onkeydown = (e) => { if (e.key === "Enter") save(); };
+}
+
 function bindStrategyTimeClose(panel) {
   if (!panel) return;
   bindTimeCloseLeg(panel.querySelector("[data-strategy-time-close-profit]"), {
@@ -8927,12 +10160,17 @@ function renderTestStrategyRiskControls() {
     bindTestStrategyTimeClose(tcEl);
     tcEl.querySelectorAll("input, button").forEach((el) => { el.disabled = locked; });
   }
+  renderRiskBudgetPanel($("test-strategy-risk-budget-panel"), testSettings, {
+    prefix: "test",
+    saveFn: setTestStrategySettings,
+    locked,
+  });
   updateBotSettingsSummaries();
 }
 
 function renderTestStrategyTimeCloseHtml() {
   const hint = uiHintHtml(
-    "Таймер тестового блока считается от открытия каждой сделки отдельно. После указанного времени сделка закрывается, пока прибыль строго выше порога — в том числе если порог пройден позже дедлайна. «Закрытие убытков» — то же для убытка (по умолчанию выкл). PnL до комиссии. Обычные SL/TP работают независимо."
+    "Таймер тестового блока считается от открытия каждой сделки отдельно. После указанного времени сделка закрывается, пока прибыль строго выше порога — в том числе если порог пройден позже дедлайна. Порог прибыли считается от цены первого входа: при достижении закрывается вся позиция, вместе с докупками. «Закрытие убытков» — то же для убытка (по умолчанию выкл). PnL до комиссии. Обычные SL/TP работают независимо."
   );
   return `
     <div class="strategy-risk-bar-inner strategy-time-close-stack">
@@ -9484,6 +10722,11 @@ function isTestStrategyId(sid) {
   return /TestStrategy$/i.test(id);
 }
 
+function isKolyTrade(trade) {
+  const tag = String(trade?.enter_tag || trade?.strategy || "");
+  return tag === "KolyShort" || tag.startsWith("KolyShort:");
+}
+
 function isTestTrade(trade, bot = "strategy") {
   if (bot !== "strategy") return false;
   if (isTestStrategyId(tradeSourceId(trade, bot))) return true;
@@ -9535,6 +10778,7 @@ function splitStrategyTrades(trades) {
   const htf = [];
   for (const t of list) {
     if (isRetiredTrade(t)) continue;
+    if (isKolyTrade(t)) continue;
     if (isHtfTrade(t)) htf.push(t);
     else if (isTestTrade(t, "strategy")) test.push(t);
     else main.push(t);
@@ -9556,7 +10800,7 @@ function renderBotBalanceSection(prefix, profit, scope, balance, note = "") {
   body.dataset.statSig = sig;
   body.innerHTML = `
     <div class="stats">
-      <div class="stat">Прибыль (закрытые)<strong>${closed}</strong>${note ? `<span class="stat-hint">${note}</span>` : ""}</div>
+      <div class="stat" title="Закрытый PnL после комиссии ${feeRateLabel()} (вход и выход)">Прибыль с комиссией<strong>${closed}</strong>${note ? `<span class="stat-hint">${note}</span>` : ""}</div>
       <div class="stat" title="Сколько USDT этот бот может использовать для новой сделки (учитываются только его сделки в БД)">
         Доступно боту<strong>${botAvail != null ? fmtUsd(botAvail) : "—"}</strong>
         <span class="stat-hint">${escapeHtml(walletHint)}</span>
@@ -9567,7 +10811,7 @@ function renderBotBalanceSection(prefix, profit, scope, balance, note = "") {
   if (summary) {
     const coin = closedCoin(profit, scope);
     const parts = [];
-    if (coin != null && Number.isFinite(Number(coin))) parts.push(`PnL ${fmtUsdSigned(coin)}`);
+    if (coin != null && Number.isFinite(Number(coin))) parts.push(`PnL с комиссией ${fmtUsdSigned(coin)}`);
     if (botAvail != null) parts.push(`доступно ${fmtUsd(botAvail)}`);
     summary.textContent = parts.length ? parts.join(" · ") : "нет данных";
   }
@@ -10319,7 +11563,7 @@ function bindBoardSwitch() {
     btn.disabled = true;
     btn.textContent = "…";
     try {
-      const result = await closeTrade(tradeBot, tradeId);
+      const result = await closeTrade(tradeBot, tradeId, btn.dataset.context || "");
       if (result?.result === "deleted") {
         showToast(`Сделка #${tradeId} удалена из базы бота (на бирже уже была закрыта).`, "ok");
       }
@@ -10352,6 +11596,10 @@ function renderTradesInto(el, bot, trades) {
         ? "htf1h-trades-summary"
       : el.id === "strategy-trades"
         ? "strategy-trades-summary"
+        : el.id === "koly-trades"
+          ? "koly-trades-summary"
+        : el.id === "spot-trades"
+          ? "spot-trades-summary"
         : el.id === "grid-trades"
           ? "grid-trades-summary"
           : el.id === "finder-trades"
@@ -10409,7 +11657,7 @@ function renderTradesInto(el, bot, trades) {
           ${
             settingsReadonly || demoMirrorAdmin
               ? ""
-              : `<button type="button" class="btn danger btn-sm" data-bot="${bot}" data-id="${t.trade_id}" data-act="forceexit">Закрыть</button>`
+              : `<button type="button" class="btn danger btn-sm" data-bot="${bot}" data-id="${t.trade_id}" data-context="${escapeHtml(t.context_id || "")}" data-act="forceexit">Закрыть</button>`
           }
         </div>
         <div class="trade-details">
@@ -10458,11 +11706,12 @@ function bindTradeListEl(el) {
     btn.disabled = true;
     btn.textContent = "…";
     try {
-      const result = await closeTrade(tradeBot, tradeId);
+      const result = await closeTrade(tradeBot, tradeId, btn.dataset.context || "");
       if (result?.result === "deleted") {
         showToast(`Сделка #${tradeId} удалена из базы бота (на бирже уже была закрыта).`, "ok");
       }
       await refreshAll();
+      if (tradeBot === "spot") await loadSpotPanel(true);
     } catch (e) {
       if (e.message === "auth") logout();
       else showToast(formatApiError(e.message), "error");
@@ -10484,6 +11733,8 @@ function bindTradeLists() {
   bindTradeListEl($("cursor-trades"));
   bindTradeListEl($("cursor50-trades"));
   bindTradeListEl($("pa-trades"));
+  bindTradeListEl($("koly-trades"));
+  bindTradeListEl($("spot-trades"));
 }
 
 function strategyActionTargets() {
@@ -10835,10 +12086,8 @@ async function loadStrategyScanInfo() {
 }
 
 function setState(bot, running, hint = "") {
-  const els =
-    bot === "strategy"
-      ? [$(BOTS[bot].stateEl), $("test-strategy-state")].filter(Boolean)
-      : [$(BOTS[bot].stateEl)].filter(Boolean);
+  if (bot === "strategy") paintTestStrategyState();
+  const els = [$(BOTS[bot].stateEl)].filter(Boolean);
   const apply = (text, className, title) => {
     for (const el of els) {
       el.textContent = text;
@@ -10956,6 +12205,8 @@ function paintBotLive(bot, { config, profit, balance, trades, running, stateHint
     renderTradesInto($(BOTS.strategy.tradesEl), bot, main);
     renderTradesInto($("test-strategy-trades"), bot, test);
     renderTradesInto($("htf1h-trades"), bot, htf || []);
+    const kolyOpen = openTrades.filter((t) => isKolyTrade(t));
+    renderTradesInto($("koly-trades"), bot, kolyOpen);
     const htfBadge = $("htf1h-state");
     const stratBadge = $("strategy-state");
     if (htfBadge && stratBadge) {
@@ -11382,6 +12633,12 @@ async function refreshServerStats() {
 async function refreshReconcileBanner() {
   const el = $("reconcile-banner");
   if (!el) return;
+  // The scan is the admin Bybit book (shared signal-engine), not the tenant's.
+  if (!isAdminUser()) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
   try {
     const data = await pairConfigApi("/position-reconcile");
     const ghosts = Number(data.ghost_count || 0);
@@ -12643,6 +13900,7 @@ async function refreshOpenTradesFast() {
       console.warn("open-trades cache:", e.message);
     }
     renderTradesSummary(cachedTrades);
+    if (boardMode === "bots") loadSpotPanel().catch(() => {});
     stampLastUpdate();
     if (boardMode === "trades") syncTradeChartsBoard();
   } catch (e) {
@@ -12801,6 +14059,13 @@ async function loadPairSettings() {
 
   syncTestSettingsFromPayload(data);
   syncLimitsFromPairPayload(data);
+  if (Array.isArray(strategy.config_whitelist) || Array.isArray(strategy.strategy_blacklist)) {
+    rememberStrategyLists(
+      strategy.config_whitelist || [],
+      strategy.strategy_blacklist || [],
+      "db"
+    );
+  }
   if (strategy.enabled_strategies) {
     enabledStrategies = { ...enabledStrategies, ...strategy.enabled_strategies };
     updateStrategyDisplay();
@@ -12887,13 +14152,22 @@ function renderTradingToggle(me) {
   statusEl.textContent = `Signal Engine: ${sigOk} · Executor: ${exeOk}`;
   const liveFlags = me?.trading_flags_live || tradingFlagsLive || tradingFlags;
   const demoFlags = me?.trading_flags_demo || tradingFlagsDemo;
+  const demoOnly = hasDemoSecrets && !hasLiveSecrets;
   chk.checked = !!(liveFlags.strategy ?? tradingFlags.strategy);
   const demoChk = $("trading-strategy-demo-enabled");
   const demoRow = $("trading-strategy-demo-row");
-  if (demoRow) demoRow.classList.toggle("hidden", !(hasDemoSecrets || isAdminUser()));
-  if (demoChk) demoChk.checked = !!demoFlags.strategy;
+  if (demoRow) demoRow.classList.toggle("hidden", !hasDemoSecrets);
+  if (demoChk) {
+    // Admin house Demo key still uses the admin trading flag. A tenant who
+    // only has a Demo API key trades from {user}__demo — follow that flag.
+    const houseDemo = demoOnly && isAdminUser() && !isImpersonating;
+    demoChk.checked = houseDemo
+      ? !!(liveFlags.strategy ?? tradingFlags.strategy)
+      : !!demoFlags.strategy;
+    demoChk.dataset.accountMode = houseDemo ? "live" : "demo";
+  }
   const liveRow = $("trading-strategy-live-row");
-  if (liveRow) liveRow.classList.toggle("hidden", !hasLiveSecrets && hasDemoSecrets && !isAdminUser());
+  if (liveRow) liveRow.classList.toggle("hidden", demoOnly);
 }
 
 function showTelegramMsg(text, isError = false) {
@@ -13017,6 +14291,7 @@ async function saveTradingToggle(enabled, accountMode = "live") {
       tradingFlagsLive = data.flags || tradingFlagsLive;
     }
     paintSharedStrategyState();
+    paintTestStrategyState();
     if (msg) {
       msg.textContent = enabled ? "Автоторговля включена" : "Автоторговля выключена (открытые сделки всё ещё мониторятся)";
       msg.className = "pair-msg ok";
@@ -13619,8 +14894,9 @@ $("trading-strategy-enabled")?.addEventListener("change", async (e) => {
 });
 $("trading-strategy-demo-enabled")?.addEventListener("change", async (e) => {
   const enabled = !!e.target.checked;
+  const mode = e.target.dataset.accountMode === "live" ? "live" : "demo";
   try {
-    await saveTradingToggle(enabled, "demo");
+    await saveTradingToggle(enabled, mode);
   } catch (err) {
     if (err.message === "auth") logout();
     e.target.checked = !enabled;
@@ -14058,6 +15334,10 @@ function goHome() {
   closeInfo();
   closeGuide();
   closeBybitGridModal();
+  $("forecast-view")?.classList.add("hidden");
+  $("forecast-view")?.setAttribute("aria-hidden", "true");
+  $("screeners-view")?.classList.add("hidden");
+  $("screeners-view")?.setAttribute("aria-hidden", "true");
   $("changelog-view")?.classList.add("hidden");
   $("changelog-view")?.setAttribute("aria-hidden", "true");
   $("logs-view")?.classList.add("hidden");
@@ -14117,6 +15397,50 @@ $("charts-btn")?.addEventListener("click", () => {
 $("report-btn")?.addEventListener("click", () => {
   toggleNavItem("report-view", openReport);
 });
+$("forecast-btn")?.addEventListener("click", () => {
+  toggleNavItem("forecast-view", openForecast);
+});
+$("screeners-btn")?.addEventListener("click", () => {
+  toggleNavItem("screeners-view", openScreeners);
+});
+$("screeners-back-btn")?.addEventListener("click", closeScreeners);
+$("screeners-refresh-btn")?.addEventListener("click", () => {
+  loadScreeners(true).catch(() => {});
+});
+document.querySelectorAll("[data-koly-mode]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    screenerKolyMode = btn.dataset.kolyMode || "all";
+    document.querySelectorAll("[data-koly-mode]").forEach((el) => {
+      const on = el.dataset.kolyMode === screenerKolyMode;
+      el.classList.toggle("is-active", on);
+      el.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    renderKolyScreen();
+  });
+});
+window.addEventListener("resize", () => {
+  if ($("screeners-view")?.classList.contains("hidden")) return;
+  if (!screenerKolyData) return;
+  renderKolyScreen();
+});
+$("forecast-back-btn")?.addEventListener("click", closeForecast);
+$("forecast-form")?.addEventListener("submit", (event) => {
+  runForecast(event).catch(() => {});
+});
+$("forecast-strategies")?.addEventListener("change", (event) => {
+  const input = event.target;
+  if (!input || input.type !== "checkbox") return;
+  if (input.checked) forecastSelected.add(input.value);
+  else forecastSelected.delete(input.value);
+});
+$("forecast-strat-all")?.addEventListener("click", () => {
+  (strategyCatalog || []).forEach((s) => forecastSelected.add(s.id));
+  renderForecastStrategies();
+});
+$("forecast-strat-none")?.addEventListener("click", () => {
+  forecastSelected.clear();
+  renderForecastStrategies();
+});
 $("info-btn").addEventListener("click", () => {
   toggleNavItem("info-modal", openInfo);
 });
@@ -14162,6 +15486,14 @@ document.addEventListener("click", (e) => {
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    if ($("forecast-view") && !$("forecast-view").classList.contains("hidden")) {
+      closeForecast();
+      return;
+    }
+    if ($("screeners-view") && !$("screeners-view").classList.contains("hidden")) {
+      closeScreeners();
+      return;
+    }
     if ($("changelog-view") && !$("changelog-view").classList.contains("hidden")) {
       closeChangelog();
       return;
@@ -14455,6 +15787,309 @@ bindChartsControls();
 bindReportControls();
 bindPnlDashboardControls();
 bindRatingControls();
+
+let kolyPanelAt = 0;
+let kolyBound = false;
+
+function kolyNum(id, fallback) {
+  const n = Number($(id)?.value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function paintBookRunning(el, enabled) {
+  if (!el) return;
+  el.textContent = enabled ? "RUNNING" : "STOPPED";
+  el.className = enabled ? "badge running" : "badge stopped";
+  el.title = enabled ? "Бот торгует" : "Бот остановлен — включите в настройках";
+}
+
+function paintBookProfit(prefix, profit) {
+  if (!profit) return;
+  renderBotBalanceSection(prefix, profit, null, { note: "общий счёт Bybit" });
+}
+
+function paintKolySettings(settings) {
+  if (!settings) return;
+  const enabled = $("koly-enabled");
+  if (enabled) enabled.checked = !!settings.enabled;
+  const set = (id, value) => {
+    const el = $(id);
+    if (el && document.activeElement !== el) el.value = value;
+  };
+  set("koly-max", settings.max_open_trades);
+  set("koly-stake", settings.stake_amount);
+  set("koly-sl", settings.stoploss_pct);
+  set("koly-tp", settings.take_profit_pct);
+  const timeOn = $("koly-time-enabled");
+  if (timeOn) timeOn.checked = settings.time_close_enabled !== false;
+  set("koly-time-min", settings.time_close_minutes);
+  set("koly-time-tp", settings.time_close_tp_pct);
+  paintBookRunning($("koly-state"), !!settings.enabled);
+  const summary = $("koly-settings-summary");
+  if (summary) {
+    const time = settings.time_close_enabled
+      ? `время ${settings.time_close_minutes} мин > ${settings.time_close_tp_pct}%`
+      : "без закрытия по времени";
+    summary.textContent = `SL −${settings.stoploss_pct}% · TP +${settings.take_profit_pct}% · ставка ${settings.stake_amount} · ${time}`;
+  }
+}
+
+function paintKolyHolds(holds, scannedAt) {
+  const el = $("koly-holds");
+  if (!el) return;
+  const rows = Array.isArray(holds) ? holds : [];
+  const holdsSummary = $("koly-holds-summary");
+  if (holdsSummary) {
+    holdsSummary.textContent = rows.length ? `${rows.length} · развернуть` : "нет · развернуть";
+  }
+  if (!rows.length) {
+    el.textContent = scannedAt
+      ? "Сейчас нет колов без отката."
+      : "Список ещё не сканировался. Нажмите «Обновить список» или дождитесь прохода бота.";
+    return;
+  }
+  const text = rows
+    .map((row) => {
+      const gain = Number(row.gain);
+      const retrace = Number(row.retrace);
+      const g = Number.isFinite(gain) ? ` +${(gain * 100).toFixed(1)}%` : "";
+      const r = Number.isFinite(retrace) ? ` откат ${(retrace * 100).toFixed(1)}%` : "";
+      return `${row.symbol || row.pair}${g}${r}`;
+    })
+    .join(" · ");
+  el.textContent = scannedAt ? `${text} · скан ${scannedAt}` : text;
+}
+
+async function loadKolyPanel(force = false) {
+  if (!sessionToken || !$("panel-koly") || !isAdminUser()) return;
+  const now = Date.now();
+  if (!force && now - kolyPanelAt < 120000) return;
+  kolyPanelAt = now;
+  try {
+    const path = force ? "/koly?refresh=1" : "/koly";
+    const data = await pairConfigApi(path);
+    paintKolySettings(data.settings);
+    paintBookProfit("koly", data.profit);
+    paintKolyHolds(data.holds, data.scanned_at);
+    const msg = $("koly-msg");
+    if (msg) {
+      if (force) {
+        msg.classList.remove("hidden");
+        msg.textContent = "Список обновлён";
+      } else {
+        msg.classList.add("hidden");
+      }
+    }
+  } catch (err) {
+    const msg = $("koly-msg");
+    if (msg && !String(err?.message || err).includes("403")) {
+      msg.classList.remove("hidden");
+      msg.textContent = "Не удалось загрузить колы";
+    }
+  }
+}
+
+function kolyPayload() {
+  return {
+    enabled: !!$("koly-enabled")?.checked,
+    max_open_trades: kolyNum("koly-max", 8),
+    stake_amount: kolyNum("koly-stake", 5),
+    stoploss_pct: kolyNum("koly-sl", 15),
+    take_profit_pct: kolyNum("koly-tp", 15),
+    time_close_enabled: !!$("koly-time-enabled")?.checked,
+    time_close_minutes: kolyNum("koly-time-min", 60),
+    time_close_tp_pct: kolyNum("koly-time-tp", 10),
+  };
+}
+
+function bindKolyPanel() {
+  if (kolyBound) return;
+  kolyBound = true;
+  $("koly-save")?.addEventListener("click", async () => {
+    const msg = $("koly-msg");
+    try {
+      const data = await pairConfigApi("/koly", "PUT", kolyPayload());
+      paintKolySettings(data.settings);
+      if (msg) {
+        msg.classList.remove("hidden");
+        msg.textContent = "Сохранено. Новый шорт — на следующем проходе, около 3 минут.";
+      }
+    } catch (err) {
+      if (msg) {
+        msg.classList.remove("hidden");
+        msg.textContent = "Не сохранилось";
+      }
+    }
+  });
+  $("koly-refresh")?.addEventListener("click", () => {
+    const msg = $("koly-msg");
+    if (msg) {
+      msg.classList.remove("hidden");
+      msg.textContent = "Сканирую колы…";
+    }
+    loadKolyPanel(true);
+  });
+  $("koly-enabled")?.addEventListener("change", async () => {
+    try {
+      const data = await pairConfigApi("/koly", "PUT", { enabled: !!$("koly-enabled")?.checked });
+      paintKolySettings(data.settings);
+    } catch (err) {
+      const msg = $("koly-msg");
+      if (msg) {
+        msg.classList.remove("hidden");
+        msg.textContent = "Не удалось переключить торговлю";
+      }
+    }
+  });
+}
+
+bindKolyPanel();
+
+let spotPanelAt = 0;
+let spotBound = false;
+/** null = spot still follows the futures switches. An object is the spot list. */
+let spotStrategyEnabled = null;
+
+function spotStrategyOn(id) {
+  if (spotStrategyEnabled && typeof spotStrategyEnabled === "object") return !!spotStrategyEnabled[id];
+  return !!enabledStrategies[id];
+}
+
+function renderSpotStrategies() {
+  const el = $("spot-strategy-toggles");
+  const summary = $("spot-strategies-summary");
+  if (!el) return;
+  const catalog = catalogByGroup("test");
+  const onCount = catalog.filter((s) => spotStrategyOn(s.id)).length;
+  const own = spotStrategyEnabled && typeof spotStrategyEnabled === "object";
+  if (summary) {
+    if (!catalog.length) summary.textContent = "нет в тестовых · развернуть";
+    else summary.textContent = own ? `${onCount} из ${catalog.length} · развернуть` : `как у тестовых · ${onCount} вкл`;
+  }
+  renderStrategyTogglesInto(el, { testGroup: true, group: "test", spotList: true });
+}
+
+async function saveSpotStrategyToggle(id, on) {
+  const catalog = catalogByGroup("test");
+  const next = {};
+  for (const s of catalog) next[s.id] = s.id === id ? !!on : spotStrategyOn(s.id);
+  spotStrategyEnabled = next;
+  renderSpotStrategies();
+  const msg = $("spot-msg");
+  try {
+    const data = await pairConfigApi("/spot", "PUT", { enabled_strategies: next });
+    if (data?.settings) paintSpotSettings(data.settings);
+    if (msg) {
+      msg.classList.remove("hidden");
+      msg.textContent = "Список стратегий спота сохранён";
+    }
+  } catch (err) {
+    if (msg) {
+      msg.classList.remove("hidden");
+      msg.textContent = "Не удалось сохранить список";
+    }
+  }
+}
+
+function paintSpotSettings(settings, trades) {
+  if (!settings) return;
+  const enabled = $("spot-enabled");
+  if (enabled) enabled.checked = !!settings.enabled;
+  const set = (id, value) => {
+    const el = $(id);
+    if (el && document.activeElement !== el) el.value = value;
+  };
+  set("spot-max", settings.max_open_trades);
+  set("spot-stake", settings.stake_amount);
+  paintBookRunning($("spot-state"), !!settings.enabled);
+  spotStrategyEnabled =
+    settings.enabled_strategies && typeof settings.enabled_strategies === "object"
+      ? settings.enabled_strategies
+      : null;
+  renderSpotStrategies();
+  const summary = $("spot-settings-summary");
+  if (summary) {
+    summary.textContent = `ставка ${settings.stake_amount} USDT · макс ${settings.max_open_trades}`;
+  }
+  if (trades !== undefined) paintSpotTrades(trades);
+}
+
+function paintSpotTrades(trades) {
+  const rows = (Array.isArray(trades) ? trades : []).map((row) => ({
+    ...row,
+    trade_id: row.trade_id ?? row.id,
+    leverage: row.leverage || 1,
+    is_short: !!row.is_short,
+    orders: row.orders || [],
+  }));
+  renderTradesInto($("spot-trades"), "spot", rows);
+}
+
+async function loadSpotPanel(force = false) {
+  if (!sessionToken || !$("panel-spot") || !isAdminUser()) return;
+  const now = Date.now();
+  if (!force && now - spotPanelAt < 10000) return;
+  spotPanelAt = now;
+  try {
+    const data = await pairConfigApi("/spot");
+    paintSpotSettings(data.settings, data.trades);
+    paintBookProfit("spot", data.profit);
+  } catch (err) {
+    const msg = $("spot-msg");
+    if (msg && !String(err?.message || err).includes("403")) {
+      msg.classList.remove("hidden");
+      msg.textContent = "Не удалось загрузить спот";
+    }
+  }
+}
+
+function spotPayload() {
+  return {
+    enabled: !!$("spot-enabled")?.checked,
+    max_open_trades: Number($("spot-max")?.value) || 8,
+    stake_amount: Number($("spot-stake")?.value) || 15,
+  };
+}
+
+function bindSpotPanel() {
+  if (spotBound) return;
+  spotBound = true;
+  $("spot-save")?.addEventListener("click", async () => {
+    const msg = $("spot-msg");
+    try {
+      const data = await pairConfigApi("/spot", "PUT", spotPayload());
+      paintSpotSettings(data.settings);
+      if (msg) {
+        msg.classList.remove("hidden");
+        msg.textContent = "Сохранено. Покупка — на следующем сигнале стратегии.";
+      }
+    } catch (err) {
+      if (msg) {
+        msg.classList.remove("hidden");
+        msg.textContent = "Не сохранилось";
+      }
+    }
+  });
+  $("spot-strategy-toggles")?.addEventListener("change", (event) => {
+    const box = event.target?.closest?.("[data-spot-strategy]");
+    if (!box) return;
+    saveSpotStrategyToggle(box.dataset.spotStrategy, box.checked);
+  });
+  $("spot-enabled")?.addEventListener("change", async () => {
+    try {
+      const data = await pairConfigApi("/spot", "PUT", { enabled: !!$("spot-enabled")?.checked });
+      paintSpotSettings(data.settings);
+    } catch (err) {
+      const msg = $("spot-msg");
+      if (msg) {
+        msg.classList.remove("hidden");
+        msg.textContent = "Не удалось переключить торговлю";
+      }
+    }
+  });
+}
+
+bindSpotPanel();
 renderStrategyRiskControls();
 renderTestStrategyRiskControls();
 renderDualHedgeControl();

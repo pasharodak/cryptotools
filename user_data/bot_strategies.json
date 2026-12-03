@@ -11,21 +11,7 @@
         "MacdEmaStrategy": false,
         "SupertrendStrategy": false,
         "TripleEmaStrategy": false,
-        "FibPullbackStrategy": false,
-        "AdxMomentum1hStrategy": false,
-        "MacdEma1hStrategy": false,
-        "Supertrend1hStrategy": false,
-        "TripleEma1hStrategy": false,
-        "HeikinAshiFlip1hStrategy": false,
-        "BollingerRsi1hStrategy": false,
-        "ElderRay1hStrategy": false,
-        "PsaraFlip1hStrategy": false,
-        "AltVolumeBreakout1hStrategy": false,
-        "HmaPpoAtrCombo1hStrategy": false,
-        "DonchianBreakout1hStrategy": false,
-        "AtrChannelBreakout1hStrategy": false,
-        "DonchianAdxVolCombo1hStrategy": false,
-        "CmfZeroCross1hStrategy": false
+        "FibPullbackStrategy": false
     },
     "inverted": {
         "PsaraFlipStrategy": false,
@@ -39,21 +25,7 @@
         "MacdEmaStrategy": false,
         "SupertrendStrategy": true,
         "TripleEmaStrategy": false,
-        "FibPullbackStrategy": false,
-        "AdxMomentum1hStrategy": false,
-        "MacdEma1hStrategy": false,
-        "Supertrend1hStrategy": false,
-        "TripleEma1hStrategy": false,
-        "HeikinAshiFlip1hStrategy": false,
-        "BollingerRsi1hStrategy": false,
-        "ElderRay1hStrategy": false,
-        "PsaraFlip1hStrategy": false,
-        "AltVolumeBreakout1hStrategy": false,
-        "HmaPpoAtrCombo1hStrategy": false,
-        "DonchianBreakout1hStrategy": false,
-        "AtrChannelBreakout1hStrategy": false,
-        "DonchianAdxVolCombo1hStrategy": false,
-        "CmfZeroCross1hStrategy": false
+        "FibPullbackStrategy": false
     },
     "trained_risk": {
         "PsaraFlipStrategy": true,
@@ -67,21 +39,7 @@
         "MacdEmaStrategy": true,
         "SupertrendStrategy": true,
         "TripleEmaStrategy": true,
-        "FibPullbackStrategy": true,
-        "AdxMomentum1hStrategy": false,
-        "MacdEma1hStrategy": false,
-        "Supertrend1hStrategy": false,
-        "TripleEma1hStrategy": false,
-        "HeikinAshiFlip1hStrategy": false,
-        "BollingerRsi1hStrategy": false,
-        "ElderRay1hStrategy": false,
-        "PsaraFlip1hStrategy": false,
-        "AltVolumeBreakout1hStrategy": false,
-        "HmaPpoAtrCombo1hStrategy": false,
-        "DonchianBreakout1hStrategy": false,
-        "AtrChannelBreakout1hStrategy": false,
-        "DonchianAdxVolCombo1hStrategy": false,
-        "CmfZeroCross1hStrategy": false
+        "FibPullbackStrategy": true
     },
     "ml_confidence": {
         "PsaraFlipStrategy": 0.45,
@@ -95,21 +53,7 @@
         "MacdEmaStrategy": 0.65,
         "SupertrendStrategy": 0.65,
         "TripleEmaStrategy": 0.65,
-        "FibPullbackStrategy": 0.65,
-        "AdxMomentum1hStrategy": 0.55,
-        "MacdEma1hStrategy": 0.55,
-        "Supertrend1hStrategy": 0.55,
-        "TripleEma1hStrategy": 0.55,
-        "HeikinAshiFlip1hStrategy": 0.55,
-        "BollingerRsi1hStrategy": 0.55,
-        "ElderRay1hStrategy": 0.55,
-        "PsaraFlip1hStrategy": 0.55,
-        "AltVolumeBreakout1hStrategy": 0.55,
-        "HmaPpoAtrCombo1hStrategy": 0.55,
-        "DonchianBreakout1hStrategy": 0.55,
-        "AtrChannelBreakout1hStrategy": 0.55,
-        "DonchianAdxVolCombo1hStrategy": 0.55,
-        "CmfZeroCross1hStrategy": 0.55
+        "FibPullbackStrategy": 0.65
     },
     "pairs": {
         "PsaraFlipStrategy": [
@@ -223,21 +167,7 @@
             "APE/USDT:USDT",
             "ID/USDT:USDT",
             "AGLD/USDT:USDT"
-        ],
-        "AdxMomentum1hStrategy": [],
-        "MacdEma1hStrategy": [],
-        "Supertrend1hStrategy": [],
-        "TripleEma1hStrategy": [],
-        "HeikinAshiFlip1hStrategy": [],
-        "BollingerRsi1hStrategy": [],
-        "ElderRay1hStrategy": [],
-        "PsaraFlip1hStrategy": [],
-        "AltVolumeBreakout1hStrategy": [],
-        "HmaPpoAtrCombo1hStrategy": [],
-        "DonchianBreakout1hStrategy": [],
-        "AtrChannelBreakout1hStrategy": [],
-        "DonchianAdxVolCombo1hStrategy": [],
-        "CmfZeroCross1hStrategy": []
+        ]
     },
     "entry_sides": {}
 }

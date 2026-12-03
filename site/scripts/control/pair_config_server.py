@@ -43,6 +43,7 @@ import tenants.tenant_manager as tm
 import tenants.tenant_context as tc
 import control.user_trading as user_trading
 import control.user_prefs as user_prefs
+import trading.risk_budget as risk_budget
 import control.control_plane as control_plane
 import control.bot_reconcile as bot_reconcile
 from grid.bybit_grid_manager import (
@@ -206,6 +207,11 @@ DEFAULT_TEST_STRATEGY_SETTINGS: dict[str, Any] = {
     "time_close_loss_enabled": False,
     "time_close_loss_minutes": 60,
     "time_close_loss_tp": 0.013,
+    "scale_in_enabled": risk_budget.DEFAULT_SCALE_IN["enabled"],
+    "scale_in_loss": risk_budget.DEFAULT_SCALE_IN["loss"],
+    "scale_in_repeats": risk_budget.DEFAULT_SCALE_IN["repeats"],
+    "balance_cap_enabled": risk_budget.DEFAULT_BALANCE_CAP["enabled"],
+    "balance_cap_amount": risk_budget.DEFAULT_BALANCE_CAP["amount"],
 }
 MIN_TEST_TAKE_PROFIT = 0.005
 MAX_TEST_TAKE_PROFIT = 0.50
@@ -1120,6 +1126,12 @@ def _trade_is_price_action(enter_tag: Any, strategy: Any) -> bool:
     )
 
 
+def _trade_is_koly(enter_tag: Any, strategy: Any) -> bool:
+    tag = str(enter_tag or "").strip()
+    name = str(strategy or "").strip()
+    return tag.startswith("KolyShort") or name.startswith("KolyShort")
+
+
 def _trade_is_model_bot(enter_tag: Any, strategy: Any) -> bool:
     return (
         _trade_is_llm(enter_tag, strategy)
@@ -1142,7 +1154,59 @@ def _closed_trade_strategy_id(enter_tag: Any, strategy: Any) -> str:
     return raw
 
 
-def closed_profit_from_db(bot: str, *, price_action_only: bool = False) -> dict[str, Any]:
+def _add_closed_profit(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for key in (
+        "profit_closed_coin",
+        "profit_closed_fiat",
+        "profit_closed_main_coin",
+        "profit_closed_test_coin",
+        "profit_closed_htf_coin",
+    ):
+        out[key] = round(float(base.get(key) or 0) + float(extra.get(key) or 0), 6)
+    for key in (
+        "trade_count",
+        "trade_count_main",
+        "trade_count_test",
+        "trade_count_htf",
+    ):
+        out[key] = int(base.get(key) or 0) + int(extra.get(key) or 0)
+    return out
+
+
+def _with_sibling_closed_profit(
+    base: dict[str, Any],
+    *,
+    price_action_only: bool,
+    include_siblings: bool,
+) -> dict[str, Any]:
+    if not include_siblings:
+        return base
+    total = dict(base)
+    for cid, _ex in _demo_sibling_contexts():
+        token = tc.set_request_user(_as_demo_context_user(cid))
+        try:
+            extra = closed_profit_from_db(
+                "strategy",
+                price_action_only=price_action_only,
+                include_siblings=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _server_log.warning("demo closed profit %s: %s", cid, exc)
+            extra = {}
+        finally:
+            tc.reset_request_user(token)
+        if extra:
+            total = _add_closed_profit(total, extra)
+    return total
+
+
+def closed_profit_from_db(
+    bot: str,
+    *,
+    price_action_only: bool = False,
+    include_siblings: bool = True,
+) -> dict[str, Any]:
     """Net closed PnL from sqlite.
 
     Signal-engine /profit is empty on the shared stack. History and stats already
@@ -1167,6 +1231,12 @@ def closed_profit_from_db(bot: str, *, price_action_only: bool = False) -> dict[
         return empty
     db_path = _bot_db_path(bot)
     if not db_path:
+        if include_siblings and bot == "strategy":
+            return _with_sibling_closed_profit(
+                empty,
+                price_action_only=price_action_only,
+                include_siblings=True,
+            )
         return empty
     query = """
         SELECT enter_tag, strategy, close_profit_abs, realized_profit,
@@ -1187,6 +1257,12 @@ def closed_profit_from_db(bot: str, *, price_action_only: bool = False) -> dict[
                 rows = conn.execute(query_legacy).fetchall()
     except sqlite3.Error as exc:
         _server_log.warning("closed profit %s: %s", bot, exc)
+        if include_siblings and bot == "strategy":
+            return _with_sibling_closed_profit(
+                empty,
+                price_action_only=price_action_only,
+                include_siblings=True,
+            )
         return empty
 
     placement = None
@@ -1218,6 +1294,8 @@ def closed_profit_from_db(bot: str, *, price_action_only: bool = False) -> dict[
             stake_amount=stake_amount,
             leverage=leverage,
         )
+        if bot == "strategy" and _trade_is_koly(enter_tag, strategy):
+            continue
         if price_action_only:
             if not _trade_is_price_action(enter_tag, strategy):
                 continue
@@ -1234,7 +1312,7 @@ def closed_profit_from_db(bot: str, *, price_action_only: bool = False) -> dict[
         else:
             main += pnl
             n_main += 1
-    return {
+    result = {
         "profit_closed_coin": round(total, 6),
         "profit_closed_fiat": round(total, 6),
         "profit_closed_main_coin": round(main, 6),
@@ -1246,9 +1324,42 @@ def closed_profit_from_db(bot: str, *, price_action_only: bool = False) -> dict[
         "trade_count_htf": n_htf,
         "source": "db",
     }
+    if include_siblings and bot == "strategy":
+        return _with_sibling_closed_profit(
+            result,
+            price_action_only=price_action_only,
+            include_siblings=True,
+        )
+    return result
 
 
-def load_closed_trades_from_db(bot: str, limit: int = 500) -> list[dict[str, Any]]:
+def _sibling_demo_closed_trades(limit: int) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    for cid, ex in _demo_sibling_contexts():
+        token = tc.set_request_user(_as_demo_context_user(cid))
+        try:
+            rows = load_closed_trades_from_db("strategy", limit, include_siblings=False)
+        except Exception as exc:  # noqa: BLE001
+            _server_log.warning("demo closed trades %s: %s", cid, exc)
+            rows = []
+        finally:
+            tc.reset_request_user(token)
+        for row in rows:
+            item = dict(row)
+            item["context_id"] = cid
+            item["account_mode"] = "demo"
+            item["exchange"] = ex
+            merged.append(item)
+    merged.sort(key=lambda t: str(t.get("close_date") or ""), reverse=True)
+    return merged[:limit] if limit else merged
+
+
+def load_closed_trades_from_db(
+    bot: str,
+    limit: int = 500,
+    *,
+    include_siblings: bool = True,
+) -> list[dict[str, Any]]:
     """Fast closed-trade list from sqlite (no bot RPC / orders payload).
 
     ``limit <= 0`` means return all closed trades (up to CLOSED_TRADES_HARD_CAP).
@@ -1258,6 +1369,8 @@ def load_closed_trades_from_db(bot: str, limit: int = 500) -> list[dict[str, Any
         return []
     db_path = _bot_db_path(bot)
     if not db_path:
+        if include_siblings and bot == "strategy":
+            return _sibling_demo_closed_trades(limit if int(limit) > 0 else CLOSED_TRADES_HARD_CAP)
         return []
     if int(limit) <= 0:
         limit = CLOSED_TRADES_HARD_CAP
@@ -1295,11 +1408,25 @@ def load_closed_trades_from_db(bot: str, limit: int = 500) -> list[dict[str, Any
                 rows = conn.execute(query_legacy, (limit,)).fetchall()
         ids = [int(r["id"]) for r in rows]
         meta_by_id = load_trade_ml_meta(bot, ids)
-        return [
+        out = [
             _closed_trade_row_to_json(r, meta_by_id.get(int(r["id"]), {})) for r in rows
         ]
+        uid = str((tc.current_user() or {}).get("id") or "")
+        venue = tm.context_exchange(uid) if uid else "bybit"
+        mode = tm.context_mode(uid) if uid else "live"
+        for item in out:
+            item["context_id"] = uid
+            item["exchange"] = venue
+            item["account_mode"] = mode
+        if include_siblings and bot == "strategy":
+            out.extend(_sibling_demo_closed_trades(limit))
+            out.sort(key=lambda t: str(t.get("close_date") or ""), reverse=True)
+            out = out[:limit]
+        return out
     except sqlite3.Error as exc:
         _server_log.warning("closed trades %s: %s", bot, exc)
+        if include_siblings and bot == "strategy":
+            return _sibling_demo_closed_trades(limit)
         return []
 
 
@@ -1308,7 +1435,9 @@ _KLINE_CACHE_LOCK = threading.Lock()
 _KLINE_TF_MS = {"1": 60_000, "5": 300_000, "15": 900_000, "60": 3_600_000}
 
 
-def market_klines_payload(pair: str, interval: str, start_ms: int, end_ms: int) -> dict[str, Any]:
+def market_klines_payload(
+    pair: str, interval: str, start_ms: int, end_ms: int, *, category: str = "linear"
+) -> dict[str, Any]:
     """Candles around a trade. Long holds return the entry window and the exit window."""
     from exchange.user_exchange import fetch_klines_range
 
@@ -1327,7 +1456,8 @@ def market_klines_payload(pair: str, interval: str, start_ms: int, end_ms: int) 
     if end_ms - start_ms > max_span:
         start_ms = end_ms - max_span
     start_ms -= start_ms % tf
-    cache_key = f"{pair}|{interval}|{start_ms}|{end_ms // tf}"
+    category = "spot" if str(category or "").lower() == "spot" else "linear"
+    cache_key = f"{category}|{pair}|{interval}|{start_ms}|{end_ms // tf}"
     now = time.monotonic()
     with _KLINE_CACHE_LOCK:
         hit = _KLINE_CACHE.get(cache_key)
@@ -1337,13 +1467,15 @@ def market_klines_payload(pair: str, interval: str, start_ms: int, end_ms: int) 
     truncated = span_bars > 900
     if truncated:
         candles = fetch_klines_range(
-            pair, interval=interval, start_ms=start_ms, end_ms=start_ms + tf * 420
+            pair, interval=interval, start_ms=start_ms, end_ms=start_ms + tf * 420, category=category
         )
         tail = fetch_klines_range(
-            pair, interval=interval, start_ms=end_ms - tf * 420, end_ms=end_ms
+            pair, interval=interval, start_ms=end_ms - tf * 420, end_ms=end_ms, category=category
         )
     else:
-        candles = fetch_klines_range(pair, interval=interval, start_ms=start_ms, end_ms=end_ms)
+        candles = fetch_klines_range(
+            pair, interval=interval, start_ms=start_ms, end_ms=end_ms, category=category
+        )
         tail = None
     payload = {
         "pair": pair,
@@ -1596,6 +1728,41 @@ def _fetch_last_prices(exchange: str) -> dict[str, float]:
     return out
 
 
+def _public_spot_last_prices() -> dict[str, float]:
+    """Bybit spot last prices. The linear book is a different market."""
+    now = time.monotonic()
+    with _price_book_lock:
+        hit = _price_book_cache.get("bybit-spot")
+        if hit and now - hit[0] < _PRICE_BOOK_TTL:
+            return hit[1]
+    out: dict[str, float] = {}
+    url = "https://api.bybit.com/v5/market/tickers?category=spot"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "cryptotools"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode())
+        items = ((data.get("result") or {}).get("list") or []) if isinstance(data, dict) else []
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or "")
+            try:
+                px = float(row.get("lastPrice") or 0)
+            except (TypeError, ValueError):
+                continue
+            if sym and px > 0:
+                out[sym] = px
+    except Exception as exc:  # noqa: BLE001
+        _server_log.warning("spot last prices: %s", exc)
+        with _price_book_lock:
+            hit = _price_book_cache.get("bybit-spot")
+            return hit[1] if hit else {}
+    if out:
+        with _price_book_lock:
+            _price_book_cache["bybit-spot"] = (time.monotonic(), out)
+    return out
+
+
 def _public_last_prices(exchange: str) -> dict[str, float]:
     ex = "binance" if str(exchange) == "binance" else "bybit"
     now = time.monotonic()
@@ -1616,7 +1783,74 @@ def _public_last_prices(exchange: str) -> dict[str, float]:
     return book
 
 
-def load_open_trades_from_db(bot: str, *, llm_mode: str = "exclude") -> list[dict[str, Any]]:
+def _demo_sibling_contexts() -> list[tuple[str, str]]:
+    """Demo books for the login session: ``(context_id, exchange)``.
+
+    Bybit demo is ``{user}__demo``, Binance demo is ``{user}__binance__demo``.
+    The panel session is the Bybit login id, so those files are invisible
+    unless we read them explicitly.
+    """
+    user = tc.current_user() or {}
+    uid = str(user.get("id") or "")
+    if not uid or tm.is_demo_context_id(uid):
+        return []
+    if tm.is_admin(user) and not tm.is_impersonating(user):
+        return []
+    owner = tm.parent_user_id_of_context(uid)
+    if not owner or uid != tm.live_context_id(owner, exchange="bybit"):
+        return []
+    out: list[tuple[str, str]] = []
+    for ex in tm.SUPPORTED_EXCHANGES:
+        try:
+            if not tm.has_mode_secrets(owner, "demo", exchange=ex):
+                continue
+            cid = tm.demo_context_id(owner, exchange=ex)
+        except Exception as exc:  # noqa: BLE001
+            _server_log.warning("demo trade context %s %s: %s", owner, ex, exc)
+            continue
+        out.append((cid, ex))
+    return out
+
+
+def _as_demo_context_user(context_id: str) -> dict[str, Any]:
+    user = dict(tc.current_user() or {})
+    user["id"] = context_id
+    user.pop("_imp_by", None)
+    user["role"] = "user"
+    return user
+
+
+def _sibling_demo_open_trades(llm_mode: str) -> list[dict[str, Any]]:
+    """Open strategy rows from every Demo sqlite of the logged-in tenant."""
+    merged: list[dict[str, Any]] = []
+    for cid, ex in _demo_sibling_contexts():
+        token = tc.set_request_user(_as_demo_context_user(cid))
+        try:
+            rows = load_open_trades_from_db(
+                "strategy",
+                llm_mode=llm_mode,
+                include_siblings=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _server_log.warning("demo open trades %s: %s", cid, exc)
+            rows = []
+        finally:
+            tc.reset_request_user(token)
+        for row in rows:
+            item = dict(row)
+            item["context_id"] = cid
+            item["account_mode"] = "demo"
+            item["exchange"] = ex
+            merged.append(item)
+    return merged
+
+
+def load_open_trades_from_db(
+    bot: str,
+    *,
+    llm_mode: str = "exclude",
+    include_siblings: bool = True,
+) -> list[dict[str, Any]]:
     """Open trades from sqlite with mark-to-market PnL for the UI.
 
     trade_executor inserts close_profit=0 on entry — that must not freeze UI at 0%.
@@ -1629,6 +1863,8 @@ def load_open_trades_from_db(bot: str, *, llm_mode: str = "exclude") -> list[dic
         return []
     db_path = _bot_db_path(bot)
     if not db_path:
+        if include_siblings and bot == "strategy":
+            return _sibling_demo_open_trades(llm_mode)
         return []
     query = """
         SELECT id, pair, strategy, enter_tag, is_short,
@@ -1742,6 +1978,7 @@ def load_open_trades_from_db(bot: str, *, llm_mode: str = "exclude") -> list[dic
                 {
                     "bot": bot,
                     "trade_id": int(r["id"]),
+                    "context_id": str((tc.current_user() or {}).get("id") or ""),
                     "pair": r["pair"],
                     "strategy": r["strategy"],
                     "enter_tag": r["enter_tag"],
@@ -1768,9 +2005,14 @@ def load_open_trades_from_db(bot: str, *, llm_mode: str = "exclude") -> list[dic
                     "orders": [],
                 }
             )
-        return attach_trade_ml_meta(bot, out)
+        out = attach_trade_ml_meta(bot, out)
+        if include_siblings and bot == "strategy":
+            out.extend(_sibling_demo_open_trades(llm_mode))
+        return out
     except sqlite3.Error as exc:
         _server_log.warning("open trades %s: %s", bot, exc)
+        if include_siblings and bot == "strategy":
+            return _sibling_demo_open_trades(llm_mode)
         return []
 
 
@@ -1948,6 +2190,12 @@ def get_open_trades_bundle(*, refresh: bool = False) -> dict[str, Any]:
                     }
             entry["closed_profit"] = closed_profit_from_db(bot)
             bots[bot] = entry
+        bots["spot"] = {
+            "trades": spot_open_chart_trades(),
+            "age_sec": 0.0,
+            "source": "db",
+            "ts": time.time(),
+        }
         return {
             "bots": bots,
             "built_at": int(time.time() * 1000),
@@ -2551,6 +2799,13 @@ def _account_mode_matches(context_id: str, mode: str) -> bool:
     m = tm.normalize_account_mode(mode, default="all")
     if m == "all":
         return True
+    # Admin demo API key is stored on id ``admin``, which context_mode calls live.
+    if str(context_id) == "admin":
+        try:
+            if tm.admin_house_key_mode() == "demo":
+                return m == "demo"
+        except Exception as exc:  # noqa: BLE001
+            _server_log.warning("admin house key mode: %s", exc)
     return tm.context_mode(context_id) == m
 
 
@@ -2583,6 +2838,7 @@ def build_stats_bundle(limit: int = 0) -> dict[str, Any]:
             "finder": closed.get("finder") or [],
             "strategy": closed.get("strategy") or [],
             "grid": closed.get("grid") or [],
+            "spot": spot_closed_trades(limit or 500),
             "bybit_history": bybit_history,
             "strategies": strategies,
             "open_summary": open_summary,
@@ -2603,6 +2859,35 @@ def _store_stats_bundle(key: str, payload: dict[str, Any], *, user_id: str | Non
         }
 
 
+def _admin_demo_house(user: dict[str, Any] | None) -> bool:
+    """True when this login is admin and the only Bybit house key is Demo API."""
+    if not user:
+        return False
+    if tm.parent_user_id_of_context(str(user.get("id") or "")) != "admin":
+        return False
+    try:
+        return tm.admin_house_key_mode() == "demo"
+    except Exception as exc:  # noqa: BLE001
+        _server_log.warning("admin house key mode: %s", exc)
+        return False
+
+
+def _empty_stats_bundle() -> dict[str, Any]:
+    return {
+        "finder": [],
+        "strategy": [],
+        "grid": [],
+        "spot": [],
+        "bybit_history": [],
+        "strategies": [],
+        "open_summary": {},
+        "built_at": int(time.time() * 1000),
+        "build_ms": 0,
+        "cached": False,
+        "demo_mirror_admin": False,
+    }
+
+
 def _stats_user_for_key(
     user: dict[str, Any] | None, key: str
 ) -> dict[str, Any] | None:
@@ -2611,12 +2896,17 @@ def _stats_user_for_key(
     The warmer and the stale rebuild both pass the login user. Building a demo
     key with that id copies the live sqlite into the demo bundle, and
     account_mode=all then lists every closed trade twice.
+
+    Admin is the exception: a Demo API key stored on id ``admin`` is the demo
+    book. Reading ``admin__demo`` would show that book as Live and leave Demo empty.
     """
     if not user or not str(key).endswith(":demo"):
         return user
     login = tm.parent_user_id_of_context(str(user.get("id") or ""))
     if not login:
         return user
+    if login == "admin" and _admin_demo_house(user):
+        return {**user, "id": "admin"}
     return {**user, "id": tm.demo_context_id(login)}
 
 
@@ -2627,6 +2917,12 @@ def _build_and_store_stats(
 ) -> dict[str, Any]:
     token = None
     try:
+        if str(key).endswith(":live") and _admin_demo_house(user):
+            payload = _empty_stats_bundle()
+            payload["account_mode"] = "live"
+            uid = str((user or {}).get("id") or "") or None
+            _store_stats_bundle(key, payload, user_id=uid)
+            return payload
         build_user = _stats_user_for_key(user, key)
         if build_user is not None:
             token = tc.set_request_user(build_user)
@@ -2674,6 +2970,7 @@ def _merge_stats_bundles(live: dict[str, Any], demo: dict[str, Any]) -> dict[str
         "finder": list(live.get("finder") or []) + list(demo.get("finder") or []),
         "strategy": list(live.get("strategy") or []) + list(demo.get("strategy") or []),
         "grid": list(live.get("grid") or []) + list(demo.get("grid") or []),
+        "spot": list(live.get("spot") or []) + list(demo.get("spot") or []),
         "bybit_history": list(live.get("bybit_history") or [])
         + list(demo.get("bybit_history") or []),
         "strategies": live.get("strategies") or demo.get("strategies") or [],
@@ -2740,12 +3037,13 @@ def get_stats_bundle(
         return out
     token = None
     try:
-        build_user = user
-        if user and mode == "demo":
-            login = tm.parent_user_id_of_context(str(user.get("id") or ""))
-            build_user = {**user, "id": tm.demo_context_id(login)}
-            token = tc.set_request_user(build_user)
-        built = build_stats_bundle(0)
+        if mode == "live" and _admin_demo_house(user):
+            built = _empty_stats_bundle()
+        else:
+            build_user = _stats_user_for_key(user, key) if user and mode == "demo" else user
+            if build_user is not None and mode == "demo":
+                token = tc.set_request_user(build_user)
+            built = build_stats_bundle(0)
         built["account_mode"] = mode
         uid = str((user or {}).get("id") or "") or None
         _store_stats_bundle(key, built, user_id=uid)
@@ -2820,6 +3118,10 @@ def _normalize_rating_bot(bot: str | None) -> str:
         return "cursor50"
     if raw in {"price_action", "pa", "priceaction"}:
         return "price_action"
+    if raw in {"koly", "kolyshort"}:
+        return "koly"
+    if raw in {"spot"}:
+        return "spot"
     return "all"
 
 
@@ -2841,14 +3143,38 @@ def _rating_trade_bot(enter_tag: str | None) -> str:
 _RETIRED_RATING_BOTS = frozenset({"llm", "llm50", "cursor", "cursor50", "price_action"})
 
 
-def _rating_include_bot(enter_tag: str | None, bot_filter: str) -> bool:
+def _rating_kind(enter_tag: str | None, book: str = "strategy") -> str:
+    """Which rating filter a closed row belongs to."""
+    if book == "spot":
+        return "spot"
+    if str(enter_tag or "").startswith("KolyShort"):
+        return "koly"
+    return _rating_trade_bot(enter_tag)
+
+
+def _rating_include_bot(
+    enter_tag: str | None, bot_filter: str, book: str = "strategy"
+) -> bool:
     wanted = _normalize_rating_bot(bot_filter)
     if wanted in _RETIRED_RATING_BOTS:
         return False
-    bot = _rating_trade_bot(enter_tag)
+    kind = _rating_kind(enter_tag, book)
     if wanted == "all":
-        return bot not in _RETIRED_RATING_BOTS
-    return bot == wanted
+        return kind not in _RETIRED_RATING_BOTS
+    return kind == wanted
+
+
+def _rating_bucket_key(
+    enter_tag: str | None, labels: dict[str, str] | None, book: str
+) -> tuple[str, str, str, bool]:
+    """Strategy rating id. Spot and koly stay separate from the futures rows."""
+    if book == "spot":
+        sid, base, label, inverted = _strategy_rating_key(enter_tag, labels)
+        spot_label = f"{label} · тестовый спот"
+        return f"{sid}:spot", base, spot_label, inverted
+    if str(enter_tag or "").startswith("KolyShort"):
+        return "KolyShort", "KolyShort", "Торговля на колах", False
+    return _strategy_rating_key(enter_tag, labels)
 
 
 def _normalize_rating_side(side: str | None) -> str:
@@ -2913,8 +3239,30 @@ def _enter_tag_is_inv(tag: str | None) -> bool:
     return ":inv" in str(tag or "").lower()
 
 
+def _normalize_rating_inv(kind: str | None) -> str:
+    """all | inv | plain. Inverted trades are enter_tag with ``:inv``."""
+    raw = str(kind or "all").strip().lower()
+    if raw in {"inv", "inverted", "invert"}:
+        return "inv"
+    if raw in {"plain", "regular", "normal", "base"}:
+        return "plain"
+    return "all"
+
+
+def _rating_include_inv(enter_tag: str | None, kind: str) -> bool:
+    wanted = _normalize_rating_inv(kind)
+    if wanted == "all":
+        return True
+    return _enter_tag_is_inv(enter_tag) if wanted == "inv" else not _enter_tag_is_inv(enter_tag)
+
+
 def _pair_rating_key(pair: str | None, enter_tag: str | None) -> tuple[str, str, bool]:
-    """Unique pair rating id/label; inverted trades get a separate «инв» row."""
+    """Pair id/label for a single type.
+
+    Inverted trades are a separate row only when the rating filter is
+    «Инвертированные» or «Обычные». Filter «Все» merges both into one pair
+    (see ``get_pair_rating_payload``).
+    """
     base = str(pair or "").strip() or "—"
     inverted = _enter_tag_is_inv(enter_tag)
     if inverted:
@@ -3035,6 +3383,8 @@ _BOT_RATING_LABELS = {
     "strategy": "Стратегии",
     "finder": "ML Finder",
     "grid": "Grid",
+    "spot": "Тестовый спот",
+    "koly": "Колы",
 }
 
 
@@ -3070,7 +3420,21 @@ def iter_all_trade_db_paths() -> list[tuple[str, str, Path]]:
                         if cand.is_file():
                             _add(uid, bot, cand)
                             break
+    spot_name = "tradesv3-spot.sqlite"
+    _add("admin", "spot", BASE / "user_data" / spot_name)
+    _add("admin", "spot", BASE / spot_name)
+    if tenants_root.is_dir():
+        for td in sorted(tenants_root.iterdir()):
+            if td.is_dir():
+                _add(td.name, "spot", td / spot_name)
     return [(uid, bot, path) for (uid, bot), path in sorted(found.items())]
+
+
+def iter_strategy_and_spot_dbs() -> list[tuple[str, Path, str]]:
+    """Strategy sqlite plus the spot book, tagged so rating can split them."""
+    rows = [(uid, path, "strategy") for uid, path in iter_all_strategy_db_paths()]
+    rows.extend((uid, path, "spot") for uid, bot, path in iter_all_trade_db_paths() if bot == "spot")
+    return rows
 
 
 def _strategy_label_map() -> dict[str, str]:
@@ -3195,6 +3559,326 @@ def _pnl_net_of_fees(
         if stake > 0:
             fees = 2.0 * stake * lev * fee
     return float(profit_abs) - fees
+
+
+def _rows_closed_net(rows: list[Any]) -> dict[str, Any]:
+    """Sum closed rows the same way the strategy card does: gross minus 0.1%×2."""
+    total = 0.0
+    for row in rows:
+        profit_abs, realized = row[0], row[1]
+        amount = row[2] if len(row) > 2 else None
+        open_rate = row[3] if len(row) > 3 else None
+        close_rate = row[4] if len(row) > 4 else None
+        stake_amount = row[5] if len(row) > 5 else None
+        leverage = row[6] if len(row) > 6 else None
+        try:
+            gross = float(profit_abs if profit_abs is not None else realized or 0.0)
+        except (TypeError, ValueError):
+            gross = 0.0
+        total += _pnl_net_of_fees(
+            gross,
+            amount=amount,
+            open_rate=open_rate,
+            close_rate=close_rate,
+            stake_amount=stake_amount,
+            leverage=leverage,
+        )
+    return {
+        "profit_closed_coin": round(total, 6),
+        "profit_closed_fiat": round(total, 6),
+        "trade_count": len(rows),
+        "source": "db",
+    }
+
+
+_CLOSED_NET_SQL = """
+    SELECT close_profit_abs, realized_profit, amount, open_rate, close_rate,
+           stake_amount, leverage
+    FROM trades
+    WHERE is_open = 0 AND close_date IS NOT NULL
+"""
+
+
+def _closed_net_from_db(db_path: Any, extra_where: str = "") -> dict[str, Any]:
+    empty = {
+        "profit_closed_coin": 0.0,
+        "profit_closed_fiat": 0.0,
+        "trade_count": 0,
+        "source": "db",
+    }
+    path = Path(db_path) if db_path else None
+    if path is None or not path.is_file():
+        return empty
+    sql = _CLOSED_NET_SQL + ((" AND " + extra_where) if extra_where else "")
+    try:
+        with sqlite3.connect(path) as conn:
+            rows = conn.execute(sql).fetchall()
+    except sqlite3.Error as exc:
+        _server_log.warning("closed net %s: %s", path, exc)
+        return empty
+    return _rows_closed_net(rows)
+
+
+def koly_closed_profit() -> dict[str, Any]:
+    return _closed_net_from_db(
+        _bot_db_path("strategy"),
+        "(enter_tag LIKE 'KolyShort%' OR strategy LIKE 'KolyShort%')",
+    )
+
+
+def _request_spot_db() -> Path | None:
+    """Spot sqlite of the current login. Sibling demo contexts are skipped.
+
+    Live and demo bundles are merged for account_mode=all. The file lives on
+    the login id, so reading it from both contexts would list each close twice.
+    """
+    user = tc.current_user() or {}
+    cid = str(user.get("id") or "")
+    if not cid:
+        return None
+    parent = tm.parent_user_id_of_context(cid) or cid
+    if "__" in cid and parent != cid:
+        return None
+    try:
+        import trading.trade_executor as te
+
+        path = te.spot_db_path(parent)
+    except Exception as exc:  # noqa: BLE001
+        _server_log.warning("spot db path: %s", exc)
+        return None
+    return path if path.is_file() else None
+
+
+def spot_closed_profit() -> dict[str, Any]:
+    return _closed_net_from_db(_request_spot_db())
+
+
+def spot_closed_trades(limit: int = 500) -> list[dict[str, Any]]:
+    """Closed spot rows for the stats modal. Same fee fields the UI already nets."""
+    path = _request_spot_db()
+    if path is None:
+        return []
+    sql = """
+        SELECT id, pair, strategy, enter_tag, is_short, open_date, close_date,
+               open_rate, close_rate, close_profit_abs, close_profit, stake_amount,
+               amount, leverage
+        FROM trades
+        WHERE is_open = 0 AND close_date IS NOT NULL
+        ORDER BY close_date DESC
+    """
+    try:
+        with sqlite3.connect(path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(sql).fetchall()
+    except sqlite3.Error as exc:
+        _server_log.warning("spot closed trades: %s", exc)
+        return []
+    out: list[dict[str, Any]] = []
+    for row in rows[:limit] if limit else rows:
+        out.append(
+            {
+                "bot": "spot",
+                "trade_id": int(row["id"]),
+                "pair": row["pair"],
+                "strategy": row["strategy"],
+                "enter_tag": row["enter_tag"],
+                "is_short": bool(row["is_short"]),
+                "open_date": row["open_date"],
+                "close_date": row["close_date"],
+                "open_rate": row["open_rate"],
+                "close_rate": row["close_rate"],
+                "close_profit_abs": row["close_profit_abs"],
+                "close_profit": row["close_profit"],
+                "stake_amount": row["stake_amount"],
+                "amount": row["amount"],
+                "leverage": row["leverage"] or 1,
+            }
+        )
+    return out
+
+
+def _spot_ml_meta(path: Path, trade_ids: list[int]) -> dict[int, dict[str, Any]]:
+    if not trade_ids:
+        return {}
+    ids = sorted({int(i) for i in trade_ids if int(i) > 0})
+    if not ids:
+        return {}
+    placeholders = ",".join("?" * len(ids))
+    query = f"""
+        SELECT ft_trade_id, cd_key, cd_value, cd_type
+        FROM trade_custom_data
+        WHERE ft_trade_id IN ({placeholders})
+          AND cd_key IN (
+            'ml_confidence', 'ml_gate_confidence', 'ml_predicted', 'ml_min_confidence',
+            'take_profit_ratio', 'stop_loss_ratio'
+          )
+    """
+    out: dict[int, dict[str, Any]] = {}
+    try:
+        with sqlite3.connect(path) as conn:
+            for trade_id, key, value, cd_type in conn.execute(query, ids):
+                entry = out.setdefault(int(trade_id), {})
+                if cd_type == "float":
+                    entry[key] = float(value)
+                elif cd_type == "int":
+                    entry[key] = int(value)
+                else:
+                    entry[key] = value
+    except sqlite3.Error as exc:
+        _server_log.warning("spot ml meta: %s", exc)
+    return out
+
+
+def spot_panel_trades() -> list[dict[str, Any]]:
+    """Open spot rows with the same card fields as a futures trade."""
+    path = _request_spot_db()
+    if path is None:
+        return []
+    query = """
+        SELECT id, pair, strategy, enter_tag, is_short,
+               open_date, open_rate, stake_amount, max_stake_amount, amount, leverage,
+               stop_loss, stop_loss_pct, min_rate, max_rate,
+               liquidation_price, funding_fees
+        FROM trades
+        WHERE is_open = 1
+        ORDER BY id DESC
+    """
+    try:
+        with sqlite3.connect(path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(query).fetchall()
+    except sqlite3.Error as exc:
+        _server_log.warning("spot panel trades: %s", exc)
+        return []
+    if not rows:
+        return []
+    try:
+        from exchange.user_exchange import ft_pair_to_symbol
+    except Exception:  # noqa: BLE001
+        ft_pair_to_symbol = None  # type: ignore[assignment]
+    book = _public_spot_last_prices() if rows else {}
+    meta = _spot_ml_meta(path, [int(r["id"]) for r in rows])
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        stake = float(r["stake_amount"] or 0)
+        open_rate = float(r["open_rate"] or 0)
+        lev = float(r["leverage"] or 1) or 1.0
+        is_short = bool(r["is_short"])
+        sym = ft_pair_to_symbol(str(r["pair"])) if ft_pair_to_symbol else str(r["pair"]).replace("/", "").replace(":USDT", "")
+        mark = float(book.get(sym) or 0) or None
+        profit_abs = 0.0
+        profit_pct = 0.0
+        if open_rate > 0 and mark:
+            price_move = (open_rate - mark) / open_rate if is_short else (mark - open_rate) / open_rate
+            profit_abs = price_move * lev * stake
+            profit_pct = price_move * lev * 100.0
+        stop_abs = r["stop_loss"]
+        stop_ratio = r["stop_loss_pct"]
+        try:
+            stop_abs_f = float(stop_abs) if stop_abs is not None else None
+        except (TypeError, ValueError):
+            stop_abs_f = None
+        try:
+            stop_ratio_f = float(stop_ratio) if stop_ratio is not None else None
+        except (TypeError, ValueError):
+            stop_ratio_f = None
+        stoploss_dist = None
+        stoploss_dist_ratio = None
+        if mark and stop_abs_f is not None:
+            stoploss_dist = (stop_abs_f - mark) if is_short else (mark - stop_abs_f)
+            if open_rate > 0:
+                stoploss_dist_ratio = stoploss_dist / open_rate
+        min_rate = r["min_rate"]
+        max_rate = r["max_rate"]
+        try:
+            min_f = float(min_rate) if min_rate is not None else None
+        except (TypeError, ValueError):
+            min_f = None
+        try:
+            max_f = float(max_rate) if max_rate is not None else None
+        except (TypeError, ValueError):
+            max_f = None
+        if mark:
+            min_f = mark if min_f is None else min(min_f, mark)
+            max_f = mark if max_f is None else max(max_f, mark)
+        try:
+            max_stake = float(r["max_stake_amount"]) if r["max_stake_amount"] is not None else stake
+        except (TypeError, ValueError):
+            max_stake = stake
+        trade_id = int(r["id"])
+        out.append(
+            {
+                "bot": "spot",
+                "trade_id": trade_id,
+                "pair": r["pair"],
+                "strategy": r["strategy"],
+                "enter_tag": r["enter_tag"],
+                "is_short": is_short,
+                "open_date": r["open_date"],
+                "open_rate": r["open_rate"],
+                "current_rate": mark,
+                "amount": r["amount"],
+                "leverage": lev,
+                "stake_amount": stake,
+                "max_stake_amount": max_stake,
+                "profit_abs": profit_abs,
+                "profit_pct": profit_pct,
+                "total_profit_abs": profit_abs,
+                "total_profit_ratio": profit_pct / 100.0,
+                "stop_loss_abs": stop_abs_f,
+                "stop_loss_ratio": stop_ratio_f,
+                "stoploss_current_dist": stoploss_dist,
+                "stoploss_current_dist_ratio": stoploss_dist_ratio,
+                "min_rate": min_f,
+                "max_rate": max_f,
+                "liquidation_price": r["liquidation_price"],
+                "funding_fees": r["funding_fees"],
+                "orders": [],
+                "ml_meta": meta.get(trade_id) or {},
+            }
+        )
+    return out
+
+
+def spot_open_chart_trades() -> list[dict[str, Any]]:
+    """Open spot rows for the charts list."""
+    path = _request_spot_db()
+    if path is None:
+        return []
+    sql = """
+        SELECT id, pair, strategy, enter_tag, is_short, open_date, open_rate,
+               stake_amount, amount, leverage
+        FROM trades
+        WHERE is_open = 1
+        ORDER BY id DESC
+    """
+    try:
+        with sqlite3.connect(path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(sql).fetchall()
+    except sqlite3.Error as exc:
+        _server_log.warning("spot open trades: %s", exc)
+        return []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        out.append(
+            {
+                "bot": "spot",
+                "id": int(row["id"]),
+                "trade_id": int(row["id"]),
+                "pair": row["pair"],
+                "strategy": row["strategy"],
+                "enter_tag": row["enter_tag"],
+                "is_short": bool(row["is_short"]),
+                "is_open": True,
+                "open_date": row["open_date"],
+                "open_rate": row["open_rate"],
+                "stake_amount": row["stake_amount"],
+                "amount": row["amount"],
+                "leverage": row["leverage"] or 1,
+            }
+        )
+    return out
 
 
 def _accumulate_rating(
@@ -3342,6 +4026,7 @@ def get_strategy_rating_payload(
     request_user: dict[str, Any] | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    inv: str = "all",
 ) -> dict[str, Any]:
     """Top strategies by net PnL across all users' strategy bots (or one user)."""
     period = str(period or "all").strip().lower()
@@ -3355,6 +4040,7 @@ def get_strategy_rating_payload(
     tf = _normalize_rating_tf(tf)
     bot_filter = _normalize_rating_bot(bot)
     side_filter = _normalize_rating_side(side)
+    inv_filter = _normalize_rating_inv(inv)
     from_ms, to_ms = _rating_period_bounds_ms(period, date_from, date_to)
     labels = _strategy_label_map()
 
@@ -3372,7 +4058,7 @@ def get_strategy_rating_payload(
         WHERE is_open = 0 AND close_date IS NOT NULL
     """
 
-    for uid, db_path in iter_all_strategy_db_paths():
+    for uid, db_path, book in iter_strategy_and_spot_dbs():
         if not _rating_include_tenant(uid, user_filter, mode):
             continue
         used = 0
@@ -3401,9 +4087,11 @@ def get_strategy_rating_payload(
                 continue
             if not _rating_include_trade(enter_tag, tf):
                 continue
-            if not _rating_include_bot(enter_tag, bot_filter):
+            if not _rating_include_bot(enter_tag, bot_filter, book):
                 continue
             if not _rating_include_side(is_short, side_filter):
+                continue
+            if not _rating_include_inv(enter_tag, inv_filter):
                 continue
             period_rows.append(
                 (trade_id, enter_tag, profit_abs, amount, open_rate, close_rate, stake_amount, leverage)
@@ -3423,7 +4111,7 @@ def get_strategy_rating_payload(
             stake_amount,
             leverage,
         ) in period_rows:
-            sid, sid_base, sid_label, inverted = _strategy_rating_key(enter_tag, labels)
+            sid, sid_base, sid_label, inverted = _rating_bucket_key(enter_tag, labels, book)
             try:
                 gross = float(profit_abs or 0.0)
             except (TypeError, ValueError):
@@ -3461,6 +4149,7 @@ def get_strategy_rating_payload(
         "period": period,
         "tf": tf,
         "side": side_filter,
+        "inv": inv_filter,
         "limit": limit,
         "user_filter": user_filter,
         "user_label": user_label,
@@ -3497,6 +4186,7 @@ def get_strategy_pair_rating_payload(
     request_user: dict[str, Any] | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    inv: str = "all",
 ) -> dict[str, Any]:
     """Strategies ranked by net PnL; each row expands to its top pairs."""
     period = str(period or "all").strip().lower()
@@ -3510,6 +4200,7 @@ def get_strategy_pair_rating_payload(
     tf = _normalize_rating_tf(tf)
     bot_filter = _normalize_rating_bot(bot)
     side_filter = _normalize_rating_side(side)
+    inv_filter = _normalize_rating_inv(inv)
     from_ms, to_ms = _rating_period_bounds_ms(period, date_from, date_to)
     labels = _strategy_label_map()
 
@@ -3527,7 +4218,7 @@ def get_strategy_pair_rating_payload(
         WHERE is_open = 0 AND close_date IS NOT NULL
     """
 
-    for uid, db_path in iter_all_strategy_db_paths():
+    for uid, db_path, book in iter_strategy_and_spot_dbs():
         if not _rating_include_tenant(uid, user_filter, mode):
             continue
         used = 0
@@ -3557,9 +4248,11 @@ def get_strategy_pair_rating_payload(
                 continue
             if not _rating_include_trade(enter_tag, tf):
                 continue
-            if not _rating_include_bot(enter_tag, bot_filter):
+            if not _rating_include_bot(enter_tag, bot_filter, book):
                 continue
             if not _rating_include_side(is_short, side_filter):
+                continue
+            if not _rating_include_inv(enter_tag, inv_filter):
                 continue
             period_rows.append(
                 (
@@ -3590,7 +4283,7 @@ def get_strategy_pair_rating_payload(
             stake_amount,
             leverage,
         ) in period_rows:
-            sid, sid_base, sid_label, inverted = _strategy_rating_key(enter_tag, labels)
+            sid, sid_base, sid_label, inverted = _rating_bucket_key(enter_tag, labels, book)
             pair_full = str(pair or "").strip() or "—"
             pair_label = _pair_coin_label(pair_full)
             try:
@@ -3655,6 +4348,7 @@ def get_strategy_pair_rating_payload(
         "period": period,
         "tf": tf,
         "side": side_filter,
+        "inv": inv_filter,
         "limit": limit,
         "mode": "strategy_pairs",
         "top_pairs": _STRATEGY_TOP_PAIRS,
@@ -3679,12 +4373,14 @@ def get_pair_rating_payload(
     request_user: dict[str, Any] | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    inv: str = "all",
 ) -> dict[str, Any]:
     """Pair ranking across all users/bots (or one user), with strategy+bot detail."""
     period = str(period or "all").strip().lower()
     if period not in {"today", "yesterday", "7d", "30d", "all"}:
         period = "all"
-    limit = max(1, min(int(limit or 100), 200))
+    # UI pages the full list. Cap only guards a runaway query.
+    limit = max(1, min(int(limit or 100), 5000))
     user_filter, user_label = _resolve_rating_user_filter(
         user_id, request_user=request_user
     )
@@ -3692,6 +4388,7 @@ def get_pair_rating_payload(
     tf = _normalize_rating_tf(tf)
     bot_filter = _normalize_rating_bot(bot)
     side_filter = _normalize_rating_side(side)
+    inv_filter = _normalize_rating_inv(inv)
     from_ms, to_ms = _rating_period_bounds_ms(period, date_from, date_to)
     labels = _strategy_label_map()
 
@@ -3746,9 +4443,11 @@ def get_pair_rating_payload(
                 continue
             if not _rating_include_trade(enter_tag, tf, bot=bot):
                 continue
-            if not _rating_include_bot(enter_tag, bot_filter):
+            if not _rating_include_bot(enter_tag, bot_filter, bot):
                 continue
             if not _rating_include_side(is_short, side_filter):
+                continue
+            if not _rating_include_inv(enter_tag, inv_filter):
                 continue
             period_rows.append(
                 (
@@ -3781,11 +4480,23 @@ def get_pair_rating_payload(
             stake_amount,
             leverage,
         ) in period_rows:
+            # «Все»: one pair holds both types. A single type filter keeps
+            # ordinary and inverted as separate rows.
+            merge_types = inv_filter == "all"
             pair_id, pair_label, inverted = _pair_rating_key(pair, enter_tag)
             pair_base = str(pair or "").strip() or "—"
+            if merge_types:
+                pair_id = pair_base
+                pair_label = pair_base
             sid = _strip_enter_tag(enter_tag)
             if not sid:
                 sid = str(strategy_name or "").strip() or bot_label
+            detail_bot_label = bot_label
+            if str(enter_tag or "").startswith("KolyShort") or str(strategy_name or "").startswith("KolyShort"):
+                sid = "KolyShort"
+                detail_bot_label = "Колы"
+            elif bot == "spot":
+                detail_bot_label = "Тестовый спот"
             try:
                 gross = float(profit_abs or 0.0)
             except (TypeError, ValueError):
@@ -3804,27 +4515,46 @@ def get_pair_rating_payload(
                 tid = 0
             conf = conf_map.get(tid)
 
-            prow = agg.setdefault(
-                pair_id,
-                _new_rating_bucket(
-                    {
-                        "pair": pair_id,
-                        "pair_base": pair_base,
-                        "label": pair_label,
-                        "inverted": inverted,
-                        "_details": {},
-                    }
-                ),
-            )
+            bucket_extra: dict[str, Any] = {
+                "pair": pair_id,
+                "pair_base": pair_base,
+                "label": pair_label,
+                "inverted": inverted,
+                "_details": {},
+            }
+            if merge_types:
+                bucket_extra["_kinds"] = {}
+            prow = agg.setdefault(pair_id, _new_rating_bucket(bucket_extra))
             _accumulate_rating(prow, pnl, confidence_pct=conf)
 
-            detail_key = f"{bot}|{sid}"
-            dmap: dict[str, Any] = prow["_details"]
-            strat_label = labels.get(sid, sid)
-            if inverted and not str(strat_label).endswith("инв"):
-                detail_label = f"{strat_label} · инв · {bot_label}"
+            detail_key = f"{detail_bot_label}|{sid}"
+            if merge_types:
+                kind_key = "inv" if inverted else "plain"
+                krow = prow["_kinds"].setdefault(
+                    kind_key,
+                    _new_rating_bucket(
+                        {
+                            "kind": kind_key,
+                            "label": "Инвертированные" if inverted else "Обычные",
+                            "inverted": inverted,
+                            "_details": {},
+                        }
+                    ),
+                )
+                _accumulate_rating(krow, pnl, confidence_pct=conf)
+                dmap: dict[str, Any] = krow["_details"]
             else:
-                detail_label = f"{strat_label} · {bot_label}"
+                dmap = prow["_details"]
+            if sid == "KolyShort":
+                strat_label = "Торговля на колах"
+            elif bot == "spot":
+                strat_label = f"{labels.get(sid, sid)} · тестовый спот"
+            else:
+                strat_label = labels.get(sid, sid)
+            if inverted and not str(strat_label).endswith("инв"):
+                detail_label = f"{strat_label} · инв · {detail_bot_label}"
+            else:
+                detail_label = f"{strat_label} · {detail_bot_label}"
             drow = dmap.setdefault(
                 detail_key,
                 _new_rating_bucket(
@@ -3832,7 +4562,7 @@ def get_pair_rating_payload(
                         "strategy_id": sid,
                         "strategy_label": strat_label,
                         "bot": bot,
-                        "bot_label": bot_label,
+                        "bot_label": detail_bot_label,
                         "label": detail_label,
                         "inverted": inverted,
                     }
@@ -3842,11 +4572,38 @@ def get_pair_rating_payload(
             used += 1
         sources.append({"user": uid, "bot": bot, "db": str(db_path.name), "trades": used})
 
-    rows: list[dict[str, Any]] = []
-    for prow in agg.values():
-        details_raw = list((prow.pop("_details", {}) or {}).values())
+    def _sorted_details(bucket: dict[str, Any]) -> list[dict[str, Any]]:
+        details_raw = list((bucket.pop("_details", {}) or {}).values())
         details = [_finalize_rating_row(d) for d in details_raw]
         details.sort(key=lambda x: float(x.get("pnl") or 0.0), reverse=True)
+        return details
+
+    rows: list[dict[str, Any]] = []
+    for prow in agg.values():
+        kinds_raw = prow.pop("_kinds", None)
+        if isinstance(kinds_raw, dict):
+            prow.pop("_details", None)
+            kinds: list[dict[str, Any]] = []
+            all_details: list[dict[str, Any]] = []
+            for key in ("plain", "inv"):
+                krow = kinds_raw.get(key)
+                if not krow or int(krow.get("trades") or 0) <= 0:
+                    continue
+                kind_details = _sorted_details(krow)
+                kind = _finalize_rating_row(krow)
+                kind["details"] = kind_details
+                kind["details_count"] = len(kind_details)
+                kinds.append(kind)
+                all_details.extend(kind_details)
+            row = _finalize_rating_row(prow)
+            row["kinds"] = kinds
+            row["details"] = all_details
+            row["details_count"] = len(all_details)
+            # Badge only when the pair is a single type. Both types stay on the pair.
+            row["inverted"] = bool(kinds[0].get("inverted")) if len(kinds) == 1 else False
+            rows.append(row)
+            continue
+        details = _sorted_details(prow)
         row = _finalize_rating_row(prow)
         row["details"] = details
         row["details_count"] = len(details)
@@ -3858,6 +4615,7 @@ def get_pair_rating_payload(
         "period": period,
         "tf": tf,
         "side": side_filter,
+        "inv": inv_filter,
         "limit": limit,
         "user_filter": user_filter,
         "user_label": user_label,
@@ -3928,6 +4686,7 @@ def get_strategy_daily_rating_payload(
     request_user: dict[str, Any] | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    inv: str = "all",
 ) -> dict[str, Any]:
     """Strategy PnL by weekday (Mon–Sun); expand day → strategies."""
     period = str(period or "all").strip().lower()
@@ -3942,6 +4701,7 @@ def get_strategy_daily_rating_payload(
     tf = _normalize_rating_tf(tf)
     bot_filter = _normalize_rating_bot(bot)
     side_filter = _normalize_rating_side(side)
+    inv_filter = _normalize_rating_inv(inv)
     from_ms, to_ms = _rating_period_bounds_ms(period, date_from, date_to)
     labels = _strategy_label_map()
 
@@ -3971,7 +4731,7 @@ def get_strategy_daily_rating_payload(
         WHERE is_open = 0 AND close_date IS NOT NULL
     """
 
-    for uid, db_path in iter_all_strategy_db_paths():
+    for uid, db_path, book in iter_strategy_and_spot_dbs():
         if not _rating_include_tenant(uid, user_filter, mode):
             continue
         used = 0
@@ -4001,9 +4761,11 @@ def get_strategy_daily_rating_payload(
                 continue
             if not _rating_include_trade(enter_tag, tf):
                 continue
-            if not _rating_include_bot(enter_tag, bot_filter):
+            if not _rating_include_bot(enter_tag, bot_filter, book):
                 continue
             if not _rating_include_side(is_short, side_filter):
+                continue
+            if not _rating_include_inv(enter_tag, inv_filter):
                 continue
             day = _close_weekday_key(close_date)
             if not day:
@@ -4038,7 +4800,7 @@ def get_strategy_daily_rating_payload(
             stake_amount,
             leverage,
         ) in period_rows:
-            sid, sid_base, sid_label, inverted = _strategy_rating_key(enter_tag, labels)
+            sid, sid_base, sid_label, inverted = _rating_bucket_key(enter_tag, labels, book)
             try:
                 gross = float(profit_abs or 0.0)
             except (TypeError, ValueError):
@@ -4106,6 +4868,7 @@ def get_strategy_daily_rating_payload(
         "period": period,
         "tf": tf,
         "side": side_filter,
+        "inv": inv_filter,
         "limit": limit,
         "mode": "weekday",
         "user_filter": user_filter,
@@ -4129,6 +4892,7 @@ def get_strategy_weekday_matrix_payload(
     request_user: dict[str, Any] | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    inv: str = "all",
 ) -> dict[str, Any]:
     """Matrix: strategies as rows, weekdays (Mon–Sun) as columns, cell = net PnL."""
     period = str(period or "all").strip().lower()
@@ -4142,6 +4906,7 @@ def get_strategy_weekday_matrix_payload(
     tf = _normalize_rating_tf(tf)
     bot_filter = _normalize_rating_bot(bot)
     side_filter = _normalize_rating_side(side)
+    inv_filter = _normalize_rating_inv(inv)
     from_ms, to_ms = _rating_period_bounds_ms(period, date_from, date_to)
     labels = _strategy_label_map()
 
@@ -4161,7 +4926,7 @@ def get_strategy_weekday_matrix_payload(
         WHERE is_open = 0 AND close_date IS NOT NULL
     """
 
-    for uid, db_path in iter_all_strategy_db_paths():
+    for uid, db_path, book in iter_strategy_and_spot_dbs():
         if not _rating_include_tenant(uid, user_filter, mode):
             continue
         used = 0
@@ -4190,9 +4955,11 @@ def get_strategy_weekday_matrix_payload(
                 continue
             if not _rating_include_trade(enter_tag, tf):
                 continue
-            if not _rating_include_bot(enter_tag, bot_filter):
+            if not _rating_include_bot(enter_tag, bot_filter, book):
                 continue
             if not _rating_include_side(is_short, side_filter):
+                continue
+            if not _rating_include_inv(enter_tag, inv_filter):
                 continue
             day = _close_weekday_key(close_date)
             if not day:
@@ -4202,7 +4969,7 @@ def get_strategy_weekday_matrix_payload(
             )
 
         for enter_tag, day, profit_abs, amount, open_rate, close_rate, stake_amount, leverage in period_rows:
-            sid, sid_base, sid_label, inverted = _strategy_rating_key(enter_tag, labels)
+            sid, sid_base, sid_label, inverted = _rating_bucket_key(enter_tag, labels, book)
             try:
                 gross = float(profit_abs or 0.0)
             except (TypeError, ValueError):
@@ -4283,6 +5050,7 @@ def get_strategy_weekday_matrix_payload(
         "period": period,
         "tf": tf,
         "side": side_filter,
+        "inv": inv_filter,
         "limit": limit,
         "mode": "weekday_matrix",
         "weekdays": weekdays,
@@ -4305,6 +5073,8 @@ def _default_bot_limits_payload() -> dict[str, Any]:
             "take_profit": DEFAULT_STRATEGY_TAKE_PROFIT,
         },
         "strategy_time_close": dict(DEFAULT_STRATEGY_TIME_CLOSE),
+        "strategy_scale_in": dict(risk_budget.DEFAULT_SCALE_IN),
+        "strategy_balance_cap": dict(risk_budget.DEFAULT_BALANCE_CAP),
         "max_open_trades_per_strategy": DEFAULT_MAX_OPEN_TRADES_PER_STRATEGY,
     }
 
@@ -4360,6 +5130,7 @@ def strategy_risk_payload(risk: dict[str, float] | None = None) -> dict[str, Any
         "stoploss_pct": round(abs(sl) * 100, 2),
         "take_profit_pct": round(tp * 100, 2),
         **strategy_time_close_payload(),
+        **strategy_risk_budget_payload(),
     }
 
 
@@ -4471,6 +5242,77 @@ def set_strategy_time_close(patch: dict[str, Any]) -> dict[str, Any]:
     uid = user_prefs.settings_owner_id()
     payload = load_bot_limits_file()
     payload["strategy_time_close"] = tc
+    user_prefs.save_bot_limits_payload(uid, payload, base=BASE)
+    return {
+        "risk": strategy_risk_payload(),
+        "reload_required": False,
+    }
+
+
+def load_strategy_scale_in() -> dict[str, Any]:
+    try:
+        uid = user_prefs.settings_owner_id()
+        data = user_prefs.load_bot_limits_payload(uid, base=BASE)
+    except Exception:
+        data = {}
+    stored = data.get("strategy_scale_in") if isinstance(data, dict) else None
+    try:
+        return risk_budget.normalize_scale_in(stored)
+    except ValueError:
+        return dict(risk_budget.DEFAULT_SCALE_IN)
+
+
+def load_strategy_balance_cap() -> dict[str, Any]:
+    try:
+        uid = user_prefs.settings_owner_id()
+        data = user_prefs.load_bot_limits_payload(uid, base=BASE)
+    except Exception:
+        data = {}
+    stored = data.get("strategy_balance_cap") if isinstance(data, dict) else None
+    try:
+        return risk_budget.normalize_balance_cap(stored)
+    except ValueError:
+        return dict(risk_budget.DEFAULT_BALANCE_CAP)
+
+
+def strategy_risk_budget_payload() -> dict[str, Any]:
+    scale = load_strategy_scale_in()
+    cap = load_strategy_balance_cap()
+    return {
+        "scale_in_enabled": bool(scale["enabled"]),
+        "scale_in_loss": float(scale["loss"]),
+        "scale_in_loss_pct": round(float(scale["loss"]) * 100, 2),
+        "scale_in_repeats": int(scale["repeats"]),
+        "balance_cap_enabled": bool(cap["enabled"]),
+        "balance_cap_amount": float(cap["amount"]),
+    }
+
+
+def set_strategy_risk_budget(patch: dict[str, Any]) -> dict[str, Any]:
+    """Scale-in and balance cap for the main block. Executor reads SQLite."""
+    scale = dict(load_strategy_scale_in())
+    cap = dict(load_strategy_balance_cap())
+    if "scale_in_enabled" in patch:
+        scale["enabled"] = bool(patch["scale_in_enabled"])
+    if "scale_in_loss_pct" in patch:
+        try:
+            scale["loss"] = float(patch["scale_in_loss_pct"]) / 100.0
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("scale_in_loss_pct must be a number") from exc
+    if "scale_in_loss" in patch:
+        scale["loss"] = patch["scale_in_loss"]
+    if "scale_in_repeats" in patch:
+        scale["repeats"] = patch["scale_in_repeats"]
+    if "balance_cap_enabled" in patch:
+        cap["enabled"] = bool(patch["balance_cap_enabled"])
+    if "balance_cap_amount" in patch:
+        cap["amount"] = patch["balance_cap_amount"]
+    scale_n = risk_budget.normalize_scale_in(scale)
+    cap_n = risk_budget.normalize_balance_cap(cap)
+    uid = user_prefs.settings_owner_id()
+    payload = load_bot_limits_file()
+    payload["strategy_scale_in"] = scale_n
+    payload["strategy_balance_cap"] = cap_n
     user_prefs.save_bot_limits_payload(uid, payload, base=BASE)
     return {
         "risk": strategy_risk_payload(),
@@ -4650,6 +5492,16 @@ def load_bot_limits_file() -> dict[str, Any]:
         payload["strategy_risk"] = risk
     try:
         payload["strategy_time_close"] = _normalize_strategy_time_close(data.get("strategy_time_close"))
+    except ValueError:
+        pass
+    try:
+        payload["strategy_scale_in"] = risk_budget.normalize_scale_in(data.get("strategy_scale_in"))
+    except ValueError:
+        pass
+    try:
+        payload["strategy_balance_cap"] = risk_budget.normalize_balance_cap(
+            data.get("strategy_balance_cap")
+        )
     except ValueError:
         pass
     return payload
@@ -5922,6 +6774,19 @@ def _normalize_test_strategy_settings(raw: dict[str, Any] | None = None) -> dict
         ),
         "loss_tp": src.get("time_close_loss_tp", DEFAULT_TEST_STRATEGY_SETTINGS["time_close_loss_tp"]),
     })
+    scale_in = risk_budget.normalize_scale_in({
+        "enabled": src.get("scale_in_enabled", DEFAULT_TEST_STRATEGY_SETTINGS["scale_in_enabled"]),
+        "loss": src.get("scale_in_loss", DEFAULT_TEST_STRATEGY_SETTINGS["scale_in_loss"]),
+        "repeats": src.get("scale_in_repeats", DEFAULT_TEST_STRATEGY_SETTINGS["scale_in_repeats"]),
+    })
+    balance_cap = risk_budget.normalize_balance_cap({
+        "enabled": src.get(
+            "balance_cap_enabled", DEFAULT_TEST_STRATEGY_SETTINGS["balance_cap_enabled"]
+        ),
+        "amount": src.get(
+            "balance_cap_amount", DEFAULT_TEST_STRATEGY_SETTINGS["balance_cap_amount"]
+        ),
+    })
     return {
         "max_open_trades": max_open,
         "max_open_trades_per_strategy": per,
@@ -5934,6 +6799,11 @@ def _normalize_test_strategy_settings(raw: dict[str, Any] | None = None) -> dict
         "time_close_loss_enabled": time_close["loss_enabled"],
         "time_close_loss_minutes": time_close["loss_minutes"],
         "time_close_loss_tp": time_close["loss_tp"],
+        "scale_in_enabled": scale_in["enabled"],
+        "scale_in_loss": scale_in["loss"],
+        "scale_in_repeats": scale_in["repeats"],
+        "balance_cap_enabled": balance_cap["enabled"],
+        "balance_cap_amount": balance_cap["amount"],
     }
 
 
@@ -5975,6 +6845,15 @@ def test_strategy_settings_payload(settings: dict[str, Any] | None = None) -> di
             abs(float(data.get("time_close_loss_tp", DEFAULT_TEST_STRATEGY_SETTINGS["time_close_loss_tp"]))) * 100,
             2,
         ),
+        "scale_in_enabled": bool(data.get("scale_in_enabled", False)),
+        "scale_in_loss": float(data.get("scale_in_loss", risk_budget.DEFAULT_SCALE_IN["loss"])),
+        "scale_in_loss_pct": round(
+            abs(float(data.get("scale_in_loss", risk_budget.DEFAULT_SCALE_IN["loss"]))) * 100,
+            2,
+        ),
+        "scale_in_repeats": int(data.get("scale_in_repeats", risk_budget.DEFAULT_SCALE_IN["repeats"])),
+        "balance_cap_enabled": bool(data.get("balance_cap_enabled", False)),
+        "balance_cap_amount": float(data.get("balance_cap_amount", 0) or 0),
     }
 
 
@@ -6025,6 +6904,21 @@ def set_test_strategy_settings(patch: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("time_close_loss_tp_pct must be a number") from exc
     if "time_close_loss_tp" in patch:
         merged["time_close_loss_tp"] = patch["time_close_loss_tp"]
+    if "scale_in_enabled" in patch:
+        merged["scale_in_enabled"] = bool(patch["scale_in_enabled"])
+    if "scale_in_loss_pct" in patch:
+        try:
+            merged["scale_in_loss"] = float(patch["scale_in_loss_pct"]) / 100.0
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("scale_in_loss_pct must be a number") from exc
+    if "scale_in_loss" in patch:
+        merged["scale_in_loss"] = patch["scale_in_loss"]
+    if "scale_in_repeats" in patch:
+        merged["scale_in_repeats"] = patch["scale_in_repeats"]
+    if "balance_cap_enabled" in patch:
+        merged["balance_cap_enabled"] = bool(patch["balance_cap_enabled"])
+    if "balance_cap_amount" in patch:
+        merged["balance_cap_amount"] = patch["balance_cap_amount"]
     normalized = _normalize_test_strategy_settings(merged)
     _save_test_strategy_settings_file(normalized)
     # Keep strategy bot ceiling ≥ test-block max so executor/ctengine don't clip earlier.
@@ -6713,6 +7607,10 @@ def get_state(bot: str) -> dict[str, Any]:
             state["scan_policy"] = user_prefs.load_strategy_scan_policy(base=BASE)
         except Exception:
             state["scan_policy"] = {"apply_whitelist": False}
+        try:
+            state["strategy_blacklist"] = user_prefs.load_strategy_blacklist(base=BASE)
+        except Exception:
+            state["strategy_blacklist"] = []
     return state
 
 
@@ -6725,6 +7623,87 @@ def sync_finder_config(mutator) -> list[str]:
     cfg.setdefault("exchange", {})["pair_whitelist"] = wl
     save_config(path, cfg)
     return wl
+
+
+def _patch_strategy_config_whitelist(pair: str, *, include: bool) -> list[str]:
+    """Add or remove one pair on the signal-engine whitelist. Blacklist is left as-is."""
+    updated: list[str] = []
+    for rel in (
+        "user_data/config_signal_engine.json",
+        "user_data/config_strategy.json",
+    ):
+        path = BASE / rel
+        if not path.is_file():
+            continue
+        try:
+            cfg = load_config(path)
+        except (OSError, json.JSONDecodeError):
+            continue
+        exchange = cfg.setdefault("exchange", {})
+        current = [
+            str(item).strip()
+            for item in (exchange.get("pair_whitelist") or [])
+            if str(item).strip()
+        ]
+        if include:
+            if pair in current:
+                continue
+            current.append(pair)
+        else:
+            if pair not in current:
+                continue
+            current = [item for item in current if item != pair]
+        exchange["pair_whitelist"] = current
+        save_config(path, cfg)
+        updated.append(rel)
+    return updated
+
+
+def set_strategy_pair_list(pair: str, target: str) -> dict[str, Any]:
+    """Move one pair between the strategy white and black lists.
+
+    Trading keeps using the whitelist only. Black is the set of pairs taken
+    out of that whitelist; putting a pair back adds it to the whitelist again.
+    """
+    pair = normalize_pair(pair)
+    kind = str(target or "").strip().lower()
+    if kind in {"black", "blacklist"}:
+        kind = "black"
+    elif kind in {"white", "whitelist"}:
+        kind = "white"
+    else:
+        raise ValueError("list must be white or black")
+
+    white = list(user_prefs.load_strategy_whitelist(base=BASE).get("pairs") or [])
+    black = list(user_prefs.load_strategy_blacklist(base=BASE))
+    if kind == "black":
+        white = [item for item in white if item != pair]
+        if pair not in black:
+            black.append(pair)
+    else:
+        black = [item for item in black if item != pair]
+        if pair not in white:
+            white.append(pair)
+    black = user_prefs.save_strategy_blacklist(black, base=BASE)
+    saved = user_prefs.save_strategy_whitelist(
+        white, source="manual", protected=True, base=BASE
+    )
+    white = list(saved.get("pairs") or [])
+    updated = _patch_strategy_config_whitelist(pair, include=(kind == "white"))
+    reload_error = None
+    if updated:
+        try:
+            reload_bot("strategy")
+        except Exception as exc:
+            reload_error = str(exc)
+    return {
+        "pair": pair,
+        "list": kind,
+        "whitelist": white,
+        "blacklist": black,
+        "configs": updated,
+        "reload_error": reload_error,
+    }
 
 
 def add_pair(pair: str) -> dict[str, Any]:
@@ -7924,6 +8903,78 @@ def _price_action_update(user_id: str, data: dict[str, Any]) -> dict[str, Any]:
     raise ValueError("price_action retired")
 
 
+_KOLY_LOCK = threading.Lock()
+_KOLY_CACHE: dict[str, Any] = {"at": 0.0, "payload": None}
+_KOLY_TTL_SEC = 180.0
+
+
+def koly_screen_payload(*, force: bool = False) -> dict[str, Any]:
+    """Bybit pump screen. One scan serves every open tab for a few minutes."""
+    now = time.time()
+    with _KOLY_LOCK:
+        cached = _KOLY_CACHE.get("payload")
+        age = now - float(_KOLY_CACHE.get("at") or 0)
+        if cached and not force and age < _KOLY_TTL_SEC:
+            out = dict(cached)
+            out["cached"] = True
+            out["age_sec"] = int(age)
+            return out
+        from scans.scan_pump_pairs import collect_koly
+
+        payload = collect_koly()
+        payload["cached"] = False
+        payload["age_sec"] = 0
+        _KOLY_CACHE["at"] = time.time()
+        _KOLY_CACHE["payload"] = payload
+        return payload
+
+
+def _koly_cached_screen() -> dict[str, Any] | None:
+    """Last screener pass only. Opening the panel must not start a new scan."""
+    with _KOLY_LOCK:
+        cached = _KOLY_CACHE.get("payload")
+        if not cached:
+            return None
+        out = dict(cached)
+        out["cached"] = True
+        return out
+
+
+def koly_settings_view(settings: dict[str, Any]) -> dict[str, Any]:
+    """Ratios for the executor, percents for the same inputs the strategy panel uses."""
+    return {
+        **settings,
+        "stoploss_pct": round(abs(float(settings["stoploss"])) * 100, 2),
+        "take_profit_pct": round(float(settings["take_profit"]) * 100, 2),
+        "time_close_tp_pct": round(float(settings["time_close_tp"]) * 100, 2),
+    }
+
+
+def koly_settings_from_body(data: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """Accept the panel's percent fields and keep anything the form did not send."""
+    merged = dict(current)
+    for key in (
+        "enabled",
+        "max_open_trades",
+        "stake_amount",
+        "time_close_enabled",
+        "time_close_minutes",
+        "stoploss",
+        "take_profit",
+        "time_close_tp",
+    ):
+        if key in data and data[key] not in (None, ""):
+            merged[key] = data[key]
+    for src, dest in (
+        ("stoploss_pct", "stoploss"),
+        ("take_profit_pct", "take_profit"),
+        ("time_close_tp_pct", "time_close_tp"),
+    ):
+        if src in data and data[src] not in (None, ""):
+            merged[dest] = float(data[src]) / 100.0
+    return merged
+
+
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
@@ -8281,6 +9332,51 @@ class Handler(BaseHTTPRequestHandler):
         if m == "demo":
             return tm.demo_context_id(login)
         return tm.live_context_id(login)
+
+    def _strategy_close_context(self, trade_id: int, context_id: str) -> str:
+        """Sqlite owner of an open strategy trade.
+
+        Test fills live on ``{user}__demo``. A close from the login session
+        must hit that file, not the empty live db.
+        """
+        login = self._login_uid()
+        owner = tm.parent_user_id_of_context(login)
+        ctx = str(context_id or "").strip()
+        if ctx:
+            if tm.is_admin(self.user) and not tm.is_impersonating(self.user):
+                return ctx
+            if tm.parent_user_id_of_context(ctx) != owner:
+                raise PermissionError("context not allowed")
+            return ctx
+        import trading.trade_executor as te
+
+        def _open_here(uid: str) -> bool:
+            path = te.db_path(uid)
+            if not path.is_file():
+                return False
+            try:
+                with sqlite3.connect(path) as conn:
+                    row = conn.execute(
+                        "SELECT 1 FROM trades WHERE id=? AND is_open=1",
+                        (int(trade_id),),
+                    ).fetchone()
+            except sqlite3.Error:
+                return False
+            return row is not None
+
+        live_uid = self._control_uid()
+        if _open_here(live_uid):
+            return live_uid
+        for ex in tm.SUPPORTED_EXCHANGES:
+            try:
+                if not tm.has_mode_secrets(owner, "demo", exchange=ex):
+                    continue
+                cid = tm.demo_context_id(owner, exchange=ex)
+            except Exception:
+                continue
+            if _open_here(cid):
+                return cid
+        return live_uid
 
     def _auth_me_payload(self) -> dict[str, Any]:
         user = self.user or {}
@@ -8769,7 +9865,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _sse_bots_events(self, parsed) -> None:
         """Long-lived SSE stream of control-plane events for the current user."""
-        uid = self._control_uid()
+        uid = self._control_uid(parsed=parsed)
         qs = parse_qs(parsed.query)
         try:
             after_id = int((qs.get("after") or ["0"])[0] or 0)
@@ -9088,6 +10184,110 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._bytes("application/json; charset=utf-8", payload)
             return
+        if path == "/spot":
+            if not (tm.is_admin(self.user) and not tm.is_impersonating(self.user)):
+                self._json(403, {"error": "раздел недоступен"})
+                return
+            settings = user_prefs.load_spot_settings("admin")
+            try:
+                trades = spot_panel_trades()
+            except Exception as exc:
+                _server_log.warning("spot open rows: %s", exc)
+                trades = []
+            self._json(
+                200,
+                {
+                    "user_id": "admin",
+                    "settings": settings,
+                    "trades": trades,
+                    "profit": spot_closed_profit(),
+                },
+            )
+            return
+        if path == "/koly":
+            if not (tm.is_admin(self.user) and not tm.is_impersonating(self.user)):
+                self._json(403, {"error": "раздел недоступен"})
+                return
+            qs = parse_qs(parsed.query)
+            if tm.is_admin(self.user) and not tm.is_impersonating(self.user):
+                uid = (qs.get("user_id") or [None])[0]
+                target = str(uid) if uid else self._login_uid()
+            else:
+                target = self._login_uid()
+            import trading.koly_bot as koly_bot
+
+            settings = user_prefs.load_koly_settings(target)
+            holds: list[dict[str, Any]] = []
+            scanned = None
+            force = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            try:
+                screen = koly_screen_payload(force=force) if force else _koly_cached_screen()
+                if screen:
+                    holds = koly_bot.hold_hits(screen)
+                    scanned = screen.get("generated_at")
+            except Exception as exc:
+                _server_log.warning("koly panel screen: %s", exc)
+            self._json(
+                200,
+                {
+                    "user_id": tm.parent_user_id_of_context(target),
+                    "settings": koly_settings_view(settings),
+                    "holds": holds,
+                    "scanned_at": scanned,
+                    "profit": koly_closed_profit(),
+                },
+            )
+            return
+        if path == "/screeners/koly":
+            qs = parse_qs(parsed.query)
+            force = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            try:
+                self._json(200, koly_screen_payload(force=force))
+            except Exception as exc:  # noqa: BLE001
+                _server_log.warning("screeners koly: %s", exc)
+                self._json(502, {"error": str(exc)[:240]})
+            return
+        if path == "/forecast":
+            if not (
+                tm.user_may_use_block(self.user, "strategy")
+                or tm.user_may_use_block(self.user, "test_strategies")
+            ):
+                self._json(403, {"error": "раздел недоступен"})
+                return
+            qs = parse_qs(parsed.query)
+            pair = (qs.get("pair") or [""])[0].strip()
+            raw_ids = (qs.get("strategies") or [""])[0]
+            ids = [part.strip() for part in raw_ids.split(",") if part.strip()]
+            if not pair or not ids:
+                self._json(400, {"error": "нужны пара и стратегии"})
+                return
+            if len(ids) > 12:
+                self._json(400, {"error": "не больше 12 стратегий за раз"})
+                return
+            try:
+                checked = [validate_strategy(sid) for sid in ids]
+            except (ValueError, PermissionError) as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            try:
+                from control.forecast import forecast_pair
+
+                names = {s["id"]: str(s.get("name") or s["id"]) for s in AVAILABLE_STRATEGIES}
+                payload = forecast_pair(
+                    pair,
+                    checked,
+                    user_id=self._login_uid(),
+                    names=names,
+                )
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001
+                _server_log.warning("forecast %s: %s", pair, exc)
+                self._json(502, {"error": str(exc)[:240]})
+                return
+            self._json(200, payload)
+            return
         if path == "/market-klines":
             if not (
                 tm.user_may_use_block(self.user, "history")
@@ -9107,8 +10307,11 @@ class Handler(BaseHTTPRequestHandler):
             if not pair or start_ms <= 0 or end_ms <= 0:
                 self._json(400, {"error": "pair, start, end required"})
                 return
+            category = (qs.get("category") or ["linear"])[0].strip().lower()
+            if category not in {"linear", "spot"}:
+                category = "linear"
             try:
-                self._json(200, market_klines_payload(pair, interval, start_ms, end_ms))
+                self._json(200, market_klines_payload(pair, interval, start_ms, end_ms, category=category))
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
             except Exception as exc:  # noqa: BLE001
@@ -9183,7 +10386,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 limit = 40
             try:
-                self._json(200, get_strategy_rating_payload(period, limit, user_q, (qs.get("tf") or ["5m"])[0], (qs.get("bot") or ["all"])[0], (qs.get("side") or ["all"])[0], (qs.get("account_mode") or qs.get("mode") or ["all"])[0], self.user, date_from=(qs.get("from") or [""])[0], date_to=(qs.get("to") or [""])[0]))
+                self._json(200, get_strategy_rating_payload(period, limit, user_q, (qs.get("tf") or ["5m"])[0], (qs.get("bot") or ["all"])[0], (qs.get("side") or ["all"])[0], (qs.get("account_mode") or qs.get("mode") or ["all"])[0], self.user, date_from=(qs.get("from") or [""])[0], date_to=(qs.get("to") or [""])[0], inv=(qs.get("inv") or ["all"])[0]))
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
             except Exception as exc:  # noqa: BLE001
@@ -9200,7 +10403,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 limit = 100
             try:
-                self._json(200, get_strategy_pair_rating_payload(period, limit, user_q, (qs.get("tf") or ["5m"])[0], (qs.get("bot") or ["all"])[0], (qs.get("side") or ["all"])[0], (qs.get("account_mode") or qs.get("mode") or ["all"])[0], self.user, date_from=(qs.get("from") or [""])[0], date_to=(qs.get("to") or [""])[0]))
+                self._json(200, get_strategy_pair_rating_payload(period, limit, user_q, (qs.get("tf") or ["5m"])[0], (qs.get("bot") or ["all"])[0], (qs.get("side") or ["all"])[0], (qs.get("account_mode") or qs.get("mode") or ["all"])[0], self.user, date_from=(qs.get("from") or [""])[0], date_to=(qs.get("to") or [""])[0], inv=(qs.get("inv") or ["all"])[0]))
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
             except Exception as exc:  # noqa: BLE001
@@ -9217,7 +10420,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 limit = 100
             try:
-                self._json(200, get_pair_rating_payload(period, limit, user_q, (qs.get("tf") or ["5m"])[0], (qs.get("bot") or ["all"])[0], (qs.get("side") or ["all"])[0], (qs.get("account_mode") or qs.get("mode") or ["all"])[0], self.user, date_from=(qs.get("from") or [""])[0], date_to=(qs.get("to") or [""])[0]))
+                self._json(200, get_pair_rating_payload(period, limit, user_q, (qs.get("tf") or ["5m"])[0], (qs.get("bot") or ["all"])[0], (qs.get("side") or ["all"])[0], (qs.get("account_mode") or qs.get("mode") or ["all"])[0], self.user, date_from=(qs.get("from") or [""])[0], date_to=(qs.get("to") or [""])[0], inv=(qs.get("inv") or ["all"])[0]))
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
             except Exception as exc:  # noqa: BLE001
@@ -9234,7 +10437,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 limit = 60
             try:
-                self._json(200, get_strategy_daily_rating_payload(period, limit, user_q, (qs.get("tf") or ["5m"])[0], (qs.get("bot") or ["all"])[0], (qs.get("side") or ["all"])[0], (qs.get("account_mode") or qs.get("mode") or ["all"])[0], self.user, date_from=(qs.get("from") or [""])[0], date_to=(qs.get("to") or [""])[0]))
+                self._json(200, get_strategy_daily_rating_payload(period, limit, user_q, (qs.get("tf") or ["5m"])[0], (qs.get("bot") or ["all"])[0], (qs.get("side") or ["all"])[0], (qs.get("account_mode") or qs.get("mode") or ["all"])[0], self.user, date_from=(qs.get("from") or [""])[0], date_to=(qs.get("to") or [""])[0], inv=(qs.get("inv") or ["all"])[0]))
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
             except Exception as exc:  # noqa: BLE001
@@ -9251,7 +10454,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 limit = 100
             try:
-                self._json(200, get_strategy_weekday_matrix_payload(period, limit, user_q, (qs.get("tf") or ["5m"])[0], (qs.get("bot") or ["all"])[0], (qs.get("side") or ["all"])[0], (qs.get("account_mode") or qs.get("mode") or ["all"])[0], self.user, date_from=(qs.get("from") or [""])[0], date_to=(qs.get("to") or [""])[0]))
+                self._json(200, get_strategy_weekday_matrix_payload(period, limit, user_q, (qs.get("tf") or ["5m"])[0], (qs.get("bot") or ["all"])[0], (qs.get("side") or ["all"])[0], (qs.get("account_mode") or qs.get("mode") or ["all"])[0], self.user, date_from=(qs.get("from") or [""])[0], date_to=(qs.get("to") or [""])[0], inv=(qs.get("inv") or ["all"])[0]))
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
             except Exception as exc:  # noqa: BLE001
@@ -9264,6 +10467,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, get_adaptive_scan_status(BASE))
             return
         if path == "/position-reconcile":
+            if not self._require_admin():
+                return
             try:
                 payload = reconcile_positions(BASE)
                 payload["auto_sync"] = {
@@ -9477,6 +10682,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(500, {"error": str(exc)})
             return
         if path == "/position-reconcile/fix":
+            if not self._require_admin():
+                return
             try:
                 # Same path as the 30m auto job (demo/live Bybit + archive ghosts).
                 self._json(200, run_position_reconcile_auto(force=True))
@@ -9499,6 +10706,26 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/force-close":
             if not self._require_writable():
                 return
+            raw_bot = str(data.get("bot") or "strategy").strip().lower()
+            if raw_bot == "spot":
+                if not (tm.is_admin(self.user) and not tm.is_impersonating(self.user)):
+                    self._json(403, {"error": "раздел недоступен"})
+                    return
+                trade_id = data.get("trade_id") or data.get("tradeid")
+                if trade_id is None:
+                    self._json(400, {"error": "trade_id required"})
+                    return
+                try:
+                    import trading.trade_executor as te
+
+                    self._json(200, te.force_close_spot_trade("admin", int(trade_id)))
+                except KeyError as exc:
+                    self._json(404, {"error": str(exc)})
+                except (TypeError, ValueError) as exc:
+                    self._json(400, {"error": str(exc)})
+                except Exception as exc:  # noqa: BLE001
+                    self._json(500, {"error": str(exc), "ok": False})
+                return
             bot = resolve_bot(data.get("bot") or "strategy")
             trade_id = data.get("trade_id") or data.get("tradeid")
             if trade_id is None:
@@ -9507,7 +10734,17 @@ class Handler(BaseHTTPRequestHandler):
             if bot != "strategy":
                 self._json(400, {"error": "force-close is for strategy shared stack; use bot forceexit"})
                 return
-            uid = self._control_uid()
+            try:
+                uid = self._strategy_close_context(
+                    int(trade_id),
+                    str(data.get("context_id") or ""),
+                )
+            except PermissionError as exc:
+                self._json(403, {"error": str(exc)})
+                return
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"error": str(exc)})
+                return
             try:
                 import trading.trade_executor as te
 
@@ -9594,6 +10831,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, add_pair(pair))
             elif action == "remove":
                 self._json(200, remove_pair(pair))
+            elif action == "strategy_list":
+                self._json(
+                    200,
+                    set_strategy_pair_list(pair, str(data.get("list") or "")),
+                )
             elif action == "set_max_trades":
                 bot = data.get("bot", "")
                 value = data.get("max_open_trades")
@@ -9789,6 +11031,11 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, set_strategy_time_close(data))
                 except ValueError as exc:
                     self._json(400, {"error": str(exc)})
+            elif action == "set_strategy_risk_budget":
+                try:
+                    self._json(200, set_strategy_risk_budget(data))
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
             elif action == "set_strategy_pairs":
                 if "strategy" not in data:
                     self._json(400, {"error": "strategy required"})
@@ -9850,7 +11097,7 @@ class Handler(BaseHTTPRequestHandler):
                             "seed_strategy_pairs, "
                             "set_dual_hedge, set_max_open_trades_per_strategy, "
                             "set_test_strategy_settings, set_strategy_risk, "
-                            "or set_strategy_time_close"
+                            "set_strategy_time_close, or set_strategy_risk_budget"
                         )
                     },
                 )
@@ -9917,6 +11164,46 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(500, {"error": "chart json save failed"})
                 return
             self._json(200, {"ok": True, "bot": bot, "trade_id": trade_id})
+            return
+        if path == "/spot":
+            if not (tm.is_admin(self.user) and not tm.is_impersonating(self.user)):
+                self._json(403, {"error": "раздел недоступен"})
+                return
+            data = self._read_json()
+            current = user_prefs.load_spot_settings("admin")
+            try:
+                saved = user_prefs.save_spot_settings("admin", {**current, **data})
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            self._json(200, {"user_id": "admin", "settings": saved})
+            return
+        if path == "/koly":
+            if not (tm.is_admin(self.user) and not tm.is_impersonating(self.user)):
+                self._json(403, {"error": "раздел недоступен"})
+                return
+            data = self._read_json()
+            qs = parse_qs(parsed.query)
+            if not (tm.is_admin(self.user) and not tm.is_impersonating(self.user)):
+                if data.get("user_id") and str(data.get("user_id")) != str(self.user["id"]):
+                    self._json(403, {"error": "нельзя менять настройки другого пользователя"})
+                    return
+                target = self._login_uid()
+            else:
+                target = str(data.get("user_id") or (qs.get("user_id") or [None])[0] or self._login_uid())
+            current = user_prefs.load_koly_settings(target)
+            try:
+                saved = user_prefs.save_koly_settings(target, koly_settings_from_body(data, current))
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            self._json(
+                200,
+                {
+                    "user_id": tm.parent_user_id_of_context(target),
+                    "settings": koly_settings_view(saved),
+                },
+            )
             return
         if path == "/trade-on":
             data = self._read_json()
@@ -10114,19 +11401,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "enabled bool required"})
                 return
             enabled = bool(data.get("enabled"))
-            if bot == "finder" and enabled:
-                self._json(400, {"error": "бот снят с панели"})
+            if bot in ("finder", "grid") and enabled:
+                self._json(400, {"error": "бот снят с прода"})
                 return
             grid_demo = None
-            if bot == "grid" and enabled:
-                if not (tm.is_admin(self.user) and not tm.is_impersonating(self.user)):
-                    self._json(403, {"error": "Grid доступен только администратору"})
-                    return
-                try:
-                    grid_demo = tm.pin_admin_grid_demo()
-                except ValueError as exc:
-                    self._json(400, {"error": str(exc)})
-                    return
             if enabled and bot_trading_disabled(bot):
                 self._json(
                     400,
@@ -10173,15 +11451,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "flags object required"})
                 return
             admin_home = tm.is_admin(self.user) and not tm.is_impersonating(self.user)
-            if "grid" in flags and bool(flags["grid"]):
-                if not admin_home:
-                    self._json(403, {"error": "Grid доступен только администратору"})
-                    return
-                try:
-                    tm.pin_admin_grid_demo()
-                except ValueError as exc:
-                    self._json(400, {"error": str(exc)})
-                    return
+            for retired in ("grid", "finder"):
+                if retired in flags:
+                    flags[retired] = False
             control_plane.ensure_init()
             saved_flags: dict[str, bool] = {}
             snaps = {}

@@ -167,21 +167,63 @@ def load_user_config(user_id: str) -> dict[str, Any]:
     return load_json(tenant_dir(user_id) / "config_strategy.json", {})
 
 
+def _positive_stake(value: Any) -> float | None:
+    try:
+        stake = float(value)
+    except (TypeError, ValueError):
+        return None
+    if stake > 0:
+        return stake
+    return None
+
+
 def _strategy_stake(user_id: str, tag: str, cfg: dict[str, Any]) -> float:
-    """1h entries use the user's 1h stake. Everything else uses the strategy stake."""
+    """Stake for a strategy order.
+
+    1h entries use the 1h stake. Test-panel tags use the test-block stake.
+    Everything else uses the main strategy stake from the login's bot_limits,
+    then the context config.
+    """
     base = trade_exit_monitor.base_enter_tag(tag)
     try:
         from control.htf1h_catalog import HTF1H_IDS
     except Exception:
         HTF1H_IDS = frozenset()
-    if base in HTF1H_IDS:
+    try:
+        import control.user_prefs as up
+    except Exception:
+        up = None  # type: ignore
+    if base in HTF1H_IDS and up is not None:
         try:
-            import control.user_prefs as up
-
             blob = up.load_bot_limits_payload(user_id)
             raw = blob.get("htf_stake_amount") if isinstance(blob, dict) else None
-            if raw is not None:
-                return float(raw)
+            htf = _positive_stake(raw)
+            if htf is not None:
+                return htf
+        except Exception:
+            pass
+    is_test = False
+    if up is not None:
+        try:
+            test_ids = load_test_strategy_ids(user_id)
+            is_test = base in test_ids or tag in test_ids
+        except Exception:
+            is_test = False
+    if is_test and up is not None:
+        try:
+            test_stake = _positive_stake(up.load_test_settings(user_id).get("stake_amount"))
+            if test_stake is not None:
+                return test_stake
+        except Exception:
+            pass
+    if up is not None:
+        try:
+            blob = up.load_bot_limits_payload(user_id)
+            stakes = blob.get("stake_amount") if isinstance(blob, dict) else None
+            if isinstance(stakes, dict):
+                main = _positive_stake(stakes.get("strategy"))
+                if main is not None:
+                    return main
         except Exception:
             pass
     try:
@@ -453,9 +495,9 @@ def db_path(user_id: str) -> Path:
     return ud
 
 
-def ensure_trades_db(user_id: str) -> Path:
+def ensure_trades_db(user_id: str, *, path: Path | None = None) -> Path:
     """Create admin/tenant trades DB with ctengine-compatible schema if missing."""
-    path = db_path(user_id)
+    path = path or db_path(user_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     created = not path.is_file()
     schema_trades = """
@@ -572,6 +614,14 @@ def ensure_trades_db(user_id: str) -> Path:
     return path
 
 
+def spot_db_path(user_id: str) -> Path:
+    return tenant_dir(user_id) / "tradesv3-spot.sqlite"
+
+
+def ensure_spot_db(user_id: str) -> Path:
+    return ensure_trades_db(user_id, path=spot_db_path(user_id))
+
+
 def get_exchange(user_id: str) -> UserBybitExchange | UserBinanceExchange | None:
     if user_id in _exchanges:
         return _exchanges[user_id]
@@ -646,6 +696,90 @@ def get_exchange(user_id: str) -> UserBybitExchange | UserBinanceExchange | None
         return None
     _exchanges[user_id] = ex
     return ex
+
+
+def balance_cap_skip_reason(user_id: str, stake: float, *, test: bool) -> str | None:
+    """Block a new entry when this panel's allocated sum, including add reserves, is full."""
+    import trading.risk_budget as risk_budget
+
+    try:
+        budget = risk_budget.load_panel_budget(user_id, test=test)
+    except Exception:
+        return None
+    cap = budget.get("balance_cap") if isinstance(budget, dict) else None
+    scale = budget.get("scale_in") if isinstance(budget, dict) else None
+    if not isinstance(cap, dict) or not cap.get("enabled"):
+        return None
+    if not isinstance(scale, dict):
+        scale = {"enabled": False, "repeats": 0}
+    try:
+        open_commit = _panel_open_commitment(user_id, test=test, scale=scale)
+    except Exception as exc:
+        return f"не удалось проверить ограничение по балансу: {exc}"
+    new_commit = risk_budget.entry_commitment(
+        stake,
+        enabled=bool(scale.get("enabled")),
+        repeats=int(scale.get("repeats") or 0),
+    )
+    return risk_budget.entry_block_reason(
+        open_commitment=open_commit,
+        new_commitment=new_commit,
+        cap_amount=float(cap.get("amount") or 0),
+        reserve=bool(scale.get("enabled")),
+    )
+
+
+def _panel_open_commitment(user_id: str, *, test: bool, scale: dict[str, Any]) -> float:
+    import trading.risk_budget as risk_budget
+
+    test_ids = load_test_strategy_ids(user_id)
+    path = db_path(user_id)
+    if not path.is_file():
+        return 0.0
+    with sqlite3.connect(path) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = list(
+            conn.execute(
+                "SELECT id, enter_tag, strategy, stake_amount FROM trades WHERE is_open=1"
+            )
+        )
+        custom: dict[int, dict[str, Any]] = {}
+        try:
+            for item in conn.execute(
+                """
+                SELECT ft_trade_id, cd_key, cd_value FROM trade_custom_data
+                WHERE cd_key IN ('scale_in_count', 'scale_unit_stake')
+                """
+            ):
+                custom.setdefault(int(item["ft_trade_id"]), {})[str(item["cd_key"])] = item["cd_value"]
+        except sqlite3.Error:
+            custom = {}
+    enabled = bool(scale.get("enabled"))
+    repeats = int(scale.get("repeats") or 0)
+    total = 0.0
+    for row in rows:
+        tag = trade_exit_monitor.base_enter_tag(str(row["enter_tag"] or row["strategy"] or ""))
+        if (tag in test_ids) != test:
+            continue
+        meta = custom.get(int(row["id"]), {})
+        try:
+            adds = int(float(meta.get("scale_in_count") or 0))
+        except (TypeError, ValueError):
+            adds = 0
+        unit: float | None = None
+        if meta.get("scale_unit_stake") not in (None, ""):
+            try:
+                unit = float(meta["scale_unit_stake"])
+            except (TypeError, ValueError):
+                unit = None
+        total += risk_budget.trade_commitment(
+            stake_amount=float(row["stake_amount"] or 0),
+            adds_done=adds,
+            stored_unit=unit,
+            repeats=repeats,
+            enabled=enabled,
+        )
+    return total
 
 
 def count_open_by_panel(user_id: str, *, test: bool) -> int:
@@ -1088,7 +1222,7 @@ def execute_for_user(user_id: str, ev: dict[str, Any]) -> None:
                 pair,
                 exc,
             )
-            _reconcile_user_positions(user_id)
+            _reconcile_user_positions(user_id, bot_pairs={pair})
             return
         global _recent_entry_ok
         _recent_entry_ok += 1
@@ -1218,6 +1352,7 @@ def force_close_trade(user_id: str, trade_id: int) -> dict[str, Any]:
         close_rate=close_rate,
         profit_abs=profit_abs,
         exit_reason="force_exit",
+        tenant_id=uid,
     )
     try:
         pair_entry_guard.release_pair("strategy", pair, side, tenant_id=uid)
@@ -1316,15 +1451,18 @@ def count_open_on_pair(user_id: str, pair: str) -> int:
 
 
 def exchange_has_position(user_id: str, pair: str, side: str) -> bool:
+    """True when this account already has that side open.
+
+    A failed position read is raised, not treated as "flat". Callers skip the
+    entry when they cannot see the exchange, so a blip cannot open a second
+    position on top of one that is already there.
+    """
     ex = get_exchange(user_id)
     if ex is None:
         return False
-    try:
-        sym = ft_pair_to_symbol(pair)
-        side_key = "sell" if side.lower() in ("short", "sell") else "buy"
-        return (sym, side_key) in ex.positions_map()
-    except Exception:
-        return False
+    sym = ft_pair_to_symbol(pair)
+    side_key = "sell" if side.lower() in ("short", "sell") else "buy"
+    return (sym, side_key) in ex.positions_map()
 
 
 _SHARED_WL_CACHE: tuple[float, set[str]] | None = None
@@ -1375,12 +1513,42 @@ def _shared_whitelist_block(pair: str) -> str | None:
     return None
 
 
+_USER_BL_CACHE: dict[str, tuple[float, set[str]]] = {}
+
+
+def user_strategy_blacklist(user_id: str) -> set[str]:
+    """Personal blacklist. Checked for both main and test entries of that login."""
+    owner = tm.parent_user_id_of_context(user_id)
+    if not owner or owner == "admin":
+        return set()
+    now = time.monotonic()
+    cached = _USER_BL_CACHE.get(owner)
+    if cached is not None and now - cached[0] < 30.0:
+        return cached[1]
+    pairs: set[str] = set()
+    try:
+        import control.user_prefs as up
+
+        pairs = {
+            str(p)
+            for p in up.load_user_strategy_blacklist(owner)
+            if str(p).strip()
+        }
+    except Exception:
+        pairs = set()
+    _USER_BL_CACHE[owner] = (now, pairs)
+    return pairs
+
+
 def pair_block_reason(user_id: str, strategy_id: str, pair: str) -> str | None:
     """Test panel may use the whole shared list. Main panel only the chosen tickers.
 
     Users with no tickers chosen trade the shared whitelist. A non-empty ticker
     list, including on 1h strategies, limits entries to those pairs.
+    A personal blacklist blocks the pair on both the main and the test bot.
     """
+    if pair in user_strategy_blacklist(user_id):
+        return f"пара {pair} в чёрном списке"
     try:
         from control.htf1h_catalog import HTF1H_IDS
     except Exception:
@@ -1430,8 +1598,10 @@ def insert_trade_row(
     stop_loss_ratio: float | None = None,
     take_profit_ratio: float | None = None,
     ml_meta: dict[str, Any] | None = None,
+    trading_mode: str = "futures",
+    book: Path | None = None,
 ) -> int:
-    path = ensure_trades_db(user_id)
+    path = book or ensure_trades_db(user_id)
     now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
     sl_price = None
     sl_pct = None
@@ -1462,7 +1632,7 @@ def insert_trade_row(
                 ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?,
-                ?, ?, '5m', 'futures', ?,
+                ?, ?, '5m', ?, ?,
                 ?, 0, 0, 0, 2
             )
             """,
@@ -1483,12 +1653,18 @@ def insert_trade_row(
                 open_rate,
                 strategy_id,
                 entry_tag,
+                trading_mode,
                 leverage,
                 1 if is_short else 0,
             ),
         )
         trade_id = int(cur.lastrowid or 0)
         meta = dict(ml_meta or {})
+        meta["position_origin"] = "bot"
+        if stake_amount and float(stake_amount) > 0:
+            meta["scale_unit_stake"] = float(stake_amount)
+        if open_rate and float(open_rate) > 0:
+            meta["first_open_rate"] = float(open_rate)
         if stop_loss_ratio is not None:
             meta["stop_loss_ratio"] = float(stop_loss_ratio)
         if take_profit_ratio is not None and float(take_profit_ratio) > 0:
@@ -1553,13 +1729,13 @@ def _ml_meta_from_event(user_id: str, ev: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _reconcile_user_positions(user_id: str) -> None:
+def _reconcile_user_positions(user_id: str, *, bot_pairs: set[str] | None = None) -> None:
     try:
         # New tenants often have no sqlite yet — create before import.
         ensure_trades_db(user_id)
         from exchange.import_exchange_positions import import_positions
 
-        result = import_positions(user_id)
+        result = import_positions(user_id, bot_pairs=bot_pairs)
         n = int(result.get("imported_count") or 0)
         if n:
             log.warning("reconcile imported %s open position(s) for user=%s", n, user_id)
@@ -1703,6 +1879,247 @@ def _close_book_pair(user_id: str, pair: str, *, tag: str = "Deepseek50", bot: s
         pass
 
 
+def _spot_open_rows(user_id: str) -> list[sqlite3.Row]:
+    path = spot_db_path(user_id)
+    if not path.is_file():
+        return []
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return list(
+            conn.execute(
+                """
+                SELECT id, pair, amount, open_rate, stake_amount, enter_tag, strategy, open_date
+                FROM trades WHERE is_open = 1 ORDER BY id
+                """
+            )
+        )
+    finally:
+        conn.close()
+
+
+def execute_spot_signal(ev: dict[str, Any]) -> None:
+    """Admin spot book. Same strategy signal, long only, its own sqlite."""
+    import control.user_prefs as user_prefs
+    import trading.spot_bot as spot_bot
+
+    user_id = "admin"
+    settings = user_prefs.load_spot_settings(user_id)
+    if not settings.get("enabled"):
+        return
+    ev = apply_user_strategy_invert(user_id, ev)
+    side = str(ev.get("side") or "")
+    if side.lower() in {"short", "sell"}:
+        return
+    sid = str(ev.get("strategy_id") or "")
+    base = _strategy_base_id(sid)
+    if not spot_bot.strategy_allowed(settings, sid, load_enabled(user_id)):
+        return
+    blocked_side = entry_side_skip(load_entry_sides(user_id).get(base, "both"), side, base or sid)
+    if blocked_side:
+        return
+    pair = str(ev.get("pair") or "")
+    # Test-style universe: the whole shared list, not the main-panel ticker picks.
+    # BTC/USDT on spot is a different market from the futures pair of the same name.
+    blocked_pair = _shared_whitelist_block(pair)
+    if blocked_pair:
+        return
+    if not ml_allows(user_id, ev):
+        return
+    rows = _spot_open_rows(user_id)
+    plan = spot_bot.plan_spot_entry(
+        ev,
+        open_pairs={spot_bot.spot_pair(str(row["pair"])) for row in rows},
+        open_count=len(rows),
+        max_open=int(settings["max_open_trades"]),
+        stake=float(settings["stake_amount"]),
+    )
+    if not plan:
+        return
+    ctx = _spot_demo_context(user_id)
+    if not ctx:
+        log.info("SPOT SKIP %s — нет Demo API", plan["pair"])
+        return
+    ex = get_exchange(ctx)
+    if ex is None or not hasattr(ex, "market_spot_buy") or not getattr(ex, "demo_trading", False):
+        log.info("SPOT SKIP %s — спот торгует только Demo", plan["pair"])
+        return
+    try:
+        res = ex.market_spot_buy(pair=str(plan["pair"]), stake_usdt=float(plan["stake"]))
+    except Exception as exc:
+        log.error("SPOT ORDER FAIL %s tag=%s — %s", plan["pair"], plan["tag"], exc)
+        return
+    sl, tp = trade_exit_monitor.risk_thresholds(
+        user_id,
+        trade_exit_monitor.base_enter_tag(str(plan["tag"])),
+        tenant_dir=tenant_dir,
+        load_json=load_json,
+        load_user_config=load_user_config,
+    )
+    book = ensure_spot_db(user_id)
+    insert_trade_row(
+        user_id,
+        pair=str(plan["pair"]),
+        strategy_id=str(ev.get("strategy_id") or plan["tag"]),
+        entry_tag=str(plan["tag"]),
+        is_short=False,
+        open_rate=float(res.get("price") or 0),
+        stake_amount=float(plan["stake"]),
+        amount=float(res.get("qty") or 0),
+        leverage=1.0,
+        stop_loss_ratio=sl,
+        take_profit_ratio=tp,
+        ml_meta=_ml_meta_from_event(user_id, ev),
+        trading_mode="spot",
+        book=book,
+    )
+    log.info(
+        "SPOT ENTRY user=%s long %s tag=%s stake=%.2f price=%.6f qty=%s demo=%s",
+        user_id,
+        plan["pair"],
+        plan["tag"],
+        float(plan["stake"]),
+        float(res.get("price") or 0),
+        res.get("qty"),
+        getattr(ex, "demo_trading", False),
+    )
+
+
+def monitor_spot_user(user_id: str) -> None:
+    """Sell the coin when the strategy SL, TP or time-close would close a long."""
+    import control.user_prefs as user_prefs
+    import trading.spot_bot as spot_bot
+
+    if not user_prefs.load_spot_settings(user_id).get("enabled"):
+        return
+    rows = _spot_open_rows(user_id)
+    if not rows:
+        return
+    ctx = _spot_demo_context(user_id)
+    ex = get_exchange(ctx) if ctx else None
+    if ex is None or not hasattr(ex, "market_spot_sell") or not getattr(ex, "demo_trading", False):
+        return
+    book = spot_db_path(user_id)
+    for row in rows:
+        pair = str(row["pair"])
+        try:
+            mark = float(ex.spot_last_price(ft_pair_to_symbol(pair)))
+        except Exception as exc:
+            log.debug("spot price %s: %s", pair, exc)
+            continue
+        open_rate = float(row["open_rate"] or 0)
+        if open_rate <= 0 or mark <= 0:
+            continue
+        try:
+            with sqlite3.connect(book) as conn:
+                conn.execute(
+                    """
+                    UPDATE trades
+                    SET max_rate = CASE WHEN max_rate IS NULL OR ? > max_rate THEN ? ELSE max_rate END,
+                        min_rate = CASE WHEN min_rate IS NULL OR ? < min_rate THEN ? ELSE min_rate END
+                    WHERE id = ? AND is_open = 1
+                    """,
+                    (mark, mark, mark, mark, int(row["id"])),
+                )
+                conn.commit()
+        except sqlite3.Error:
+            pass
+        ratio = (mark - open_rate) / open_rate
+        tag = str(row["enter_tag"] or row["strategy"] or "")
+        base = trade_exit_monitor.base_enter_tag(tag)
+        sl, tp = trade_exit_monitor.risk_thresholds(
+            user_id,
+            base,
+            tenant_dir=tenant_dir,
+            load_json=load_json,
+            load_user_config=load_user_config,
+        )
+        is_test = trade_exit_monitor._is_test_panel_tag(
+            user_id, base, tenant_dir=tenant_dir, load_json=load_json
+        )
+        time_close = (
+            trade_exit_monitor._test_time_close_settings(user_id)
+            if is_test
+            else trade_exit_monitor._strategy_time_close_settings(user_id)
+        )
+        reason = spot_bot.exit_reason(
+            profit_ratio=ratio,
+            age_minutes=trade_exit_monitor._trade_age_minutes(row["open_date"]),
+            stoploss=sl,
+            take_profit=tp,
+            time_close=time_close,
+        )
+        if not reason:
+            continue
+        try:
+            res = ex.market_spot_sell(pair=pair, qty=float(row["amount"] or 0))
+        except Exception as exc:
+            log.error("SPOT CLOSE FAIL %s — %s", pair, exc)
+            continue
+        if not res.get("closed"):
+            log.info(
+                "SPOT CLOSE SKIP %s reason=%s balance=%s — trade stays open",
+                pair,
+                res.get("reason"),
+                res.get("balance"),
+            )
+            continue
+        close_rate = float(res.get("price") or mark)
+        pnl = ratio * float(row["stake_amount"] or 0)
+        archive_trade_in_db(
+            book,
+            int(row["id"]),
+            close_rate=close_rate,
+            profit_abs=pnl,
+            exit_reason=reason,
+            tenant_id=user_id,
+        )
+        log.info("SPOT EXIT user=%s %s %s price=%.6f", user_id, reason, pair, close_rate)
+
+
+def force_close_spot_trade(user_id: str, trade_id: int) -> dict[str, Any]:
+    """Manual close of one spot long on the demo book."""
+    tid = int(trade_id)
+    path = spot_db_path(user_id)
+    if not path.is_file():
+        raise FileNotFoundError(f"spot db missing for {user_id}")
+    with sqlite3.connect(path) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM trades WHERE id=? AND is_open=1",
+            (tid,),
+        ).fetchone()
+    if not row:
+        raise KeyError(f"open spot trade #{tid} not found")
+    ctx = _spot_demo_context(user_id)
+    ex = get_exchange(ctx) if ctx else None
+    if ex is None or not hasattr(ex, "market_spot_sell") or not getattr(ex, "demo_trading", False):
+        raise RuntimeError("спот закрывается только на Demo")
+    pair = str(row["pair"] or "")
+    open_rate = float(row["open_rate"] or 0)
+    stake = float(row["stake_amount"] or 0)
+    try:
+        mark = float(ex.spot_last_price(ft_pair_to_symbol(pair)))
+    except Exception:
+        mark = open_rate
+    reason = "force_exit"
+    res = ex.market_spot_sell(pair=pair, qty=float(row["amount"] or 0))
+    if not res.get("closed"):
+        raise RuntimeError("биржа не закрыла спотовую позицию")
+    close_rate = float(res.get("price") or mark or open_rate)
+    ratio = (close_rate - open_rate) / open_rate if open_rate > 0 else 0.0
+    archive_trade_in_db(
+        path,
+        tid,
+        close_rate=close_rate,
+        profit_abs=ratio * stake,
+        exit_reason=reason,
+        tenant_id=user_id,
+    )
+    log.info("SPOT FORCE CLOSE user=%s #%s %s price=%.6f", user_id, tid, pair, close_rate)
+    return {"ok": True, "result": "closed", "trade_id": tid}
+
+
 def process_event(ev: dict[str, Any]) -> None:
     eid = str(ev.get("id") or "")
     if not eid or eid in _processed:
@@ -1736,6 +2153,11 @@ def process_event(ev: dict[str, Any]) -> None:
             execute_for_user(uid, ev)
         except Exception as exc:
             log.exception("execute user=%s signal=%s: %s", uid, eid, exc)
+    if bot == "strategy":
+        try:
+            execute_spot_signal(ev)
+        except Exception as exc:
+            log.exception("spot signal=%s: %s", eid, exc)
     _processed.add(eid)
 
 
@@ -1841,8 +2263,196 @@ def _log_idle_status(traders: list[str]) -> None:
         )
 
 
+KOLY_INTERVAL_SEC = 180.0
+_koly_lock = threading.Lock()
+
+
+def _spot_demo_context(login_id: str = "admin") -> str | None:
+    """Demo Bybit context, the same book the test strategies use.
+
+    Admin's demo keys live on the login id ``admin``. Other logins keep demo
+    keys on ``{uid}__demo``. A live key is never used for this bot.
+    """
+    import tenants.trading_context as tctx
+
+    if uses_demo_api(login_id):
+        return login_id
+    demo_id = tctx.demo_context_id(login_id, exchange="bybit")
+    if demo_id != login_id and (
+        uses_demo_api(demo_id) or tm.has_mode_secrets(login_id, "demo", exchange="bybit")
+    ):
+        return demo_id
+    return None
+
+
+def _koly_context(user_id: str) -> str | None:
+    """Bybit book for this login: live when live keys exist, otherwise demo."""
+    import tenants.trading_context as tctx
+
+    if tm.has_mode_secrets(user_id, "live", exchange="bybit"):
+        return tctx.live_context_id(user_id, exchange="bybit")
+    if tm.has_mode_secrets(user_id, "demo", exchange="bybit"):
+        return tctx.demo_context_id(user_id, exchange="bybit")
+    return None
+
+
+def _open_koly_short(user_id: str, pair: str, *, stake: float, sl: float, tp: float) -> None:
+    import trading.koly_bot as koly_bot
+
+    if count_open_on_pair(user_id, pair) > 0:
+        return
+    ex = get_exchange(user_id)
+    if ex is None:
+        return
+    ok_claim, claim_reason = pair_entry_guard.claim_pair(
+        "koly",
+        pair,
+        "short",
+        tenant_id=user_id,
+        check_bybit=(user_id == "admin"),
+    )
+    if not ok_claim:
+        log.info("KOLY SKIP user=%s %s — %s", user_id, pair, claim_reason)
+        return
+    leverage = 3.0
+    try:
+        ensure_trades_db(user_id)
+        res = ex.market_entry(
+            pair=pair,
+            side="short",
+            stake_usdt=stake,
+            leverage=leverage,
+            stop_loss=sl,
+            take_profit=tp,
+        )
+    except Exception as exc:
+        pair_entry_guard.release_pair("koly", pair, "short", tenant_id=user_id)
+        log.error("KOLY ORDER FAIL user=%s %s stake=%.2f — %s", user_id, pair, stake, exc)
+        return
+    price = float(res.get("price") or 0)
+    qty = float(res.get("qty") or 0)
+    try:
+        insert_trade_row(
+            user_id,
+            pair=pair,
+            strategy_id=koly_bot.TAG,
+            entry_tag=koly_bot.TAG,
+            is_short=True,
+            open_rate=price,
+            stake_amount=stake,
+            amount=qty,
+            leverage=leverage,
+            stop_loss_ratio=sl,
+            take_profit_ratio=tp,
+        )
+    except Exception as exc:
+        log.error("KOLY DB FAIL user=%s %s: %s", user_id, pair, exc)
+        _reconcile_user_positions(user_id, bot_pairs={pair})
+        return
+    log.info(
+        "KOLY ENTRY user=%s short %s stake=%.2f price=%.6f qty=%s demo=%s",
+        user_id,
+        pair,
+        stake,
+        price,
+        qty,
+        getattr(ex, "demo_trading", False),
+    )
+
+
+def run_koly_cycle() -> None:
+    """One shared screener pass, then shorts for users who turned the bot on."""
+    import control.user_prefs as user_prefs
+    import trading.koly_bot as koly_bot
+    from scans.scan_pump_pairs import collect_koly
+
+    enabled: list[tuple[str, dict[str, Any]]] = []
+    for user in tm.load_users():
+        if not user.get("enabled", True) or tm.is_demo_account(user):
+            continue
+        uid = str(user.get("id") or "")
+        # Open to other logins later. Until then only the admin book can short.
+        if uid != "admin":
+            continue
+        settings = user_prefs.load_koly_settings(uid)
+        if not settings.get("enabled"):
+            continue
+        ctx = _koly_context(uid)
+        if not ctx:
+            log.info("KOLY SKIP user=%s — нет Bybit ключей", uid)
+            continue
+        enabled.append((ctx, settings))
+    if not enabled:
+        return
+    try:
+        payload = collect_koly(exchange="bybit")
+    except Exception as exc:
+        log.warning("koly scan: %s", exc)
+        return
+    hits = koly_bot.hold_hits(payload)
+    log.info("koly scan holds=%s users=%s", len(hits), len(enabled))
+    for ctx, settings in enabled:
+        open_pairs: set[str] = set()
+        ceilings: dict[str, float] = {}
+        try:
+            path = db_path(ctx)
+            if path.is_file():
+                with sqlite3.connect(path) as conn:
+                    rows = conn.execute(
+                        "SELECT pair FROM trades WHERE is_open=1"
+                    ).fetchall()
+                    closed = conn.execute(
+                        """
+                        SELECT pair, open_rate, close_rate, open_date, close_date
+                        FROM trades
+                        WHERE is_open=0
+                          AND (enter_tag LIKE 'KolyShort%' OR strategy LIKE 'KolyShort%')
+                        """
+                    ).fetchall()
+                open_pairs = {str(row[0]) for row in rows if row and row[0]}
+                ceilings = koly_bot.stop_ceilings(
+                    [
+                        {
+                            "pair": row[0],
+                            "open_rate": row[1],
+                            "close_rate": row[2],
+                            "open_date": row[3],
+                            "close_date": row[4],
+                        }
+                        for row in closed
+                    ]
+                )
+        except sqlite3.Error as exc:
+            log.warning("koly open pairs user=%s: %s", ctx, exc)
+            continue
+        tradable = koly_bot.hits_below_stop_ceiling(hits, ceilings)
+        allowed = {str(hit.get("pair") or "") for hit in tradable}
+        blocked = [
+            str(hit.get("pair") or "")
+            for hit in hits
+            if str(hit.get("pair") or "") not in allowed
+        ]
+        if blocked:
+            log.info("KOLY BLOCK user=%s above stopped entry: %s", ctx, ", ".join(blocked))
+        room = koly_bot.pairs_to_short(
+            tradable,
+            open_pairs=open_pairs,
+            open_count=count_open_trades(ctx, tag=koly_bot.TAG),
+            max_open=int(settings["max_open_trades"]),
+        )
+        for pair in room:
+            _open_koly_short(
+                ctx,
+                pair,
+                stake=float(settings["stake_amount"]),
+                sl=float(settings["stoploss"]),
+                tp=float(settings["take_profit"]),
+            )
+
+
 def main() -> None:
     log.info("trade executor started; feed=%s exit_interval=%ss", signal_bus.feed_path(), EXIT_INTERVAL_SEC)
+    last_koly = time.monotonic() - KOLY_INTERVAL_SEC
     traders = user_trading.list_active_traders("strategy")
     log.info("active traders for strategy: %s", traders or "(none)")
     if not traders:
@@ -1900,6 +2510,10 @@ def main() -> None:
         now = time.monotonic()
         if now - last_exit >= EXIT_INTERVAL_SEC:
             trade_exit_monitor.monitor_all_users(exit_ctx)
+            try:
+                monitor_spot_user("admin")
+            except Exception as exc:
+                log.warning("spot monitor: %s", exc)
             for uid in user_trading.list_active_traders("strategy"):
                 try:
                     ensure_trades_db(uid)
@@ -1907,6 +2521,18 @@ def main() -> None:
                     log.warning("ensure db user=%s: %s", uid, exc)
                 _reconcile_user_positions(uid)
             last_exit = now
+        if now - last_koly >= KOLY_INTERVAL_SEC and _koly_lock.acquire(blocking=False):
+            last_koly = now
+
+            def _koly_job() -> None:
+                try:
+                    run_koly_cycle()
+                except Exception as exc:
+                    log.warning("koly cycle: %s", exc)
+                finally:
+                    _koly_lock.release()
+
+            threading.Thread(target=_koly_job, name="koly", daemon=True).start()
         if now - last_status >= 60.0:
             _log_idle_status(traders if traders else user_trading.list_active_traders("strategy"))
             last_status = now

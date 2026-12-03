@@ -15,7 +15,7 @@
     "minimal_roi": {
         "0": 1.0
     },
-    "stoploss": -0.2,
+    "stoploss": -0.15,
     "use_custom_stoploss": true,
     "unfilledtimeout": {
         "entry": 30,

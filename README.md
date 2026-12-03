@@ -38,12 +38,11 @@ Browser → HTTPS :8443 (nginx)
 |------|--------------|------|
 | `cryptotools-signal-engine` | `config_signal_engine.json` | 8081 |
 | `trade-executor` | `scripts/trade_executor.py` | — |
-| `cryptotools-grid` | `config_grid.json` | 8082 |
-| `cryptotools-finder` | `config.json` | 8080 |
 | `cryptotools-price-action` | `scripts/price_action_bot.py` | — |
 | `pair-config` | `pair_config_server.py` | 8090 |
 | `cryptotools-telegram-bot` | `telegram_bot.py` | — |
 
+`cryptotools-grid` / `cryptotools-finder` сняты с прода: юниты замаскированы, старт из панели не поднимает процесс.
 `cryptotools-llm` / `cryptotools-cursor` retired: units disabled, сигналы отклоняются `trade-executor`.
 
 Секреты на VPS: `/home/cryptotools/.cryptotools.env`. SSH: `site/deploy/id_rsa/id_rsa`, user `root`.  
@@ -60,7 +59,7 @@ Browser → HTTPS :8443 (nginx)
 5. **Один Strategy-бот** = `MultiStrategyRouter` + shared executor (tenant’ы не поднимают отдельный strategy-unit).
 6. **Start/Stop в UI** пишет `desired` в `control_plane.sqlite`; `bot_reconcile` поднимает процессы через:
    - admin: `deploy/admin-systemctl.sh` (на сервере, NOPASSWD sudoers);
-   - tenant grid/finder: `deploy/tenant-systemctl.sh` (на сервере).
+   - tenant-юниты: `deploy/tenant-systemctl.sh` (на сервере). Grid и Finder не стартуют.
 7. **Настройки пользователя** (enabled, placement, test limits) — в `control_plane.sqlite` (`user_settings`), не только JSON.
 8. **Коммиты / push** — только по просьбе. **Не выдумывать PnL** — смотреть отчёты/логи.
 9. **Деплой Contabo** — VPN off; ключ `site/deploy/id_rsa`; хост `194.163.149.122`; деплой-скрипты хранятся вне репозитория.
@@ -115,9 +114,8 @@ SSH (VPN off): `ssh -i site/deploy/id_rsa/id_rsa root@194.163.149.122`.
 Проверка на сервере:
 
 ```bash
-systemctl is-active cryptotools-signal-engine trade-executor cryptotools-grid cryptotools-finder pair-config
+systemctl is-active cryptotools-signal-engine trade-executor pair-config
 journalctl -u pair-config -n 50 --no-pager
-journalctl -u cryptotools-finder -n 40 --no-pager
 ```
 
 ---

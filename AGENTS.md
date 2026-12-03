@@ -17,7 +17,7 @@
 
 | Слой | Где | Зачем |
 |------|-----|-------|
-| Live | `site/` | signal-engine + executor + Grid + Finder |
+| Live | `site/` | signal-engine + executor |
 | UI | `site/custom-ui/` → VPS `/var/www/criptotools-ui` | панель `:8443` |
 | Control API | `pair_config_server.py` | whitelist, JWT, control-plane, reconcile |
 | ML gate | `user_data/ml/` + models | `confirm_trade_entry` |
@@ -70,12 +70,11 @@ cryptotools/
 |---------|--------|------|-----|
 | `cryptotools-signal-engine` | `config_signal_engine.json` | MultiStrategyRouter (`CT_SIGNAL_ONLY`) | `:8081` |
 | `trade-executor` | `trade_executor.py` | сигналы → Bybit/Binance по юзеру (`trade_on`) | — |
-| `cryptotools-grid` | `config_grid.json` | VolatilityGridStrategy | `:8082` |
-| `cryptotools-finder` | `config.json` | TradeFinderStrategy | `:8080` |
 | `pair-config` | `pair_config_server.py` | UI API, control-plane | `:8090` |
 | `cryptotools-telegram-bot` | `telegram_bot.py` | Mini App + уведомления | — |
 
 Продовый путь Strategy: **signal-engine → signal_bus → trade-executor**.  
+`cryptotools-grid` / Grid и `cryptotools-finder` / Finder — сняты с прода (юниты и шаблоны `@` замаскированы, control-plane не стартует их).
 `cryptotools-price-action` / Price Action — retired (unit disabled, код удалён, сигналы отклоняются executor).  
 `cryptotools-llm` / fixed Cursor (`cursor`) — retired.  
 `cryptotools-cursor` / **Cursor 50** — retired (unit disabled; `/cursor50` → 410; флаги в `RETIRED_BOTS`).  
@@ -93,7 +92,7 @@ Legacy `cryptotools-strategy` + `config_strategy.json` — не основной
 - **Один логин** — `users.json` (`account_kind: live`), без `*_demo` аккаунтов и без Live↔Demo switch.
 - **Multi-exchange dual keys** — Live/Demo × Bybit/Binance в настройках. Contexts: `{uid}` / `{uid}__demo` (Bybit), `{uid}__binance` / `{uid}__binance__demo` (Binance). Secrets/tenant dirs per context.
 - **`trade_on_main` / `trade_on_test`** (prefs / select «Биржа» на панелях Стратегии и Тестовые): `bybit` | `binance` | `all`. Default **`bybit`**. API: `GET|PUT /trade-on`. Тест → только Demo; copy-to-main не убирает из Тестовых.
-- **Боты:** Основные стратегии / Grid / Finder — twin Live+Demo при наличии ключей (флаги на Bybit-контексте, наследуются биржами). **Тестовые** — только Demo API (без дубля).
+- **Боты:** Основные стратегии — twin Live+Demo при наличии ключей (флаги на Bybit-контексте, наследуются биржами). **Тестовые** — только Demo API (без дубля). Grid и Finder не стартуют.
 - Логин JWT → `bot-proxy/{bot}/...`. Placement — в панели основных стратегий; prefs в SQLite. Start/Stop с `account_mode=live|demo`.
 - Новые users: боты OFF; блок `test_strategies` доступен (торгует после Demo-ключей).
 - Миграция legacy `*_demo`: `POST /users/migrate-demo-accounts` (после деплоя).
@@ -103,7 +102,7 @@ Legacy `cryptotools-strategy` + `config_strategy.json` — не основной
 
 - DB: `user_data/control_plane.sqlite` (desired / observed / outbox / user_settings) — ключ `user_id` = trading context.
 - API: `GET|PATCH /bots/{strategy|grid|finder}?account_mode=…`, SSE `/bots/events`.
-- UI пишет **desired**; worker `bot_reconcile` поднимает process + sync `trading_enabled`.
+- UI пишет **desired**; worker `bot_reconcile` поднимает strategy-процесс и sync `trading_enabled`. Grid/Finder: `enable` отклоняется, юниты masked.
 
 ### Telegram
 
@@ -125,7 +124,7 @@ Legacy `cryptotools-strategy` + `config_strategy.json` — не основной
 3. Mean-rev → ADX-cap; вход → ML gate по `SCENARIO_BY_TAG`.
 4. Выход: ROI/SL роутера; per-tag через `TAG_RISK` (`custom_stoploss` / `custom_roi`).
 5. Глобальный fallback: SL **−15%**, ROI **+5%**.
-6. UI-панели: **Тестовые** → **Стратегии** → Grid → Bybit Grid → Finder. Placement: promote/demote (per user). Каталог: `AVAILABLE_STRATEGIES` в pair-config (`id`, `num`, `ui_order`, `test_group`).
+6. UI-панели: **Тестовые** → **Стратегии**. Grid и Finder сняты с прода (процессы не поднимаются). Bybit Grid — отдельный API биржи, не юнит `cryptotools-grid`. Placement: promote/demote (per user). Каталог: `AVAILABLE_STRATEGIES` в pair-config (`id`, `num`, `ui_order`, `test_group`).
 7. Актуальный pack / сценарии: `simulation/config/prod_top30_pack.json`, `prod_ml_bots.json`, `enabled` на VPS в DB/JSON — **не копировать устаревшие списки #1–116 из старых чатов**.
 
 ### Добавить стратегию в прод
@@ -170,7 +169,7 @@ Legacy `cryptotools-strategy` + `config_strategy.json` — не основной
 | Деплой | приватный деплой-набор владельца (в репозитории отсутствует) |
 | Логи | `journalctl -u cryptotools-*-n 80` |
 | Sync позиций | UI «Синхронизировать» |
-| Finder не стартует (auth) | проверить sudoers/wrapper на сервере (батник в репо не входит) |
+| Grid / Finder | не поднимать: юниты masked, API `бот снят с прода` |
 
 ---
 
@@ -198,8 +197,8 @@ cd D:\cryptotools\site
 
 ```bash
 # Contabo
-systemctl is-active cryptotools-signal-engine trade-executor cryptotools-grid cryptotools-finder pair-config
-journalctl -u cryptotools-finder -n 40 --no-pager
+systemctl is-active cryptotools-signal-engine trade-executor pair-config
+journalctl -u pair-config -n 40 --no-pager
 ```
 
 ---

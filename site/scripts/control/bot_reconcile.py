@@ -235,6 +235,8 @@ def _tenant_systemctl(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def ensure_process_linux(user_id: str, bot: str) -> tuple[bool, str]:
+    if bot in ("grid", "finder"):
+        return False, "retired"
     if _shared_strategy(bot):
         # Shared stack for admin AND tenants (no cryptotools-strategy@user).
         for unit in ("cryptotools-signal-engine", "trade-executor"):
@@ -301,6 +303,8 @@ def _spawn_windows(args: list[str], log_tag: str) -> tuple[bool, str]:
 
 
 def ensure_process_windows(user_id: str, bot: str) -> tuple[bool, str]:
+    if bot in ("grid", "finder"):
+        return False, "retired"
     if _shared_strategy(bot):
         # Shared signal-engine + executor for every user (tenant = flags only).
         if not port_open(8081):
@@ -560,35 +564,8 @@ def _mark_grid_demo_applied() -> None:
 
 
 def prepare_admin_grid_demo() -> tuple[bool, str]:
-    """Pin demo keys, then reload the shared Grid unit so those keys win."""
-    try:
-        info = tm.pin_admin_grid_demo()
-    except ValueError as exc:
-        return False, str(exc)
-    env_path = Path(str(info.get("env_file") or ""))
-    if IS_WINDOWS or not env_path:
-        return True, ""
-    status = _install_grid_demo_dropin(env_path)
-    if status == "failed":
-        return False, (
-            "Grid не переключён на Demo: нет прав записать "
-            "/etc/systemd/system/cryptotools-grid.service.d/10-demo.conf. "
-            "Ключи записаны в user_data/grid.demo.env."
-        )
-    if status == "installed":
-        rel = _systemctl("daemon-reload")
-        if rel.returncode != 0:
-            return False, (rel.stderr or rel.stdout or "daemon-reload failed").strip()
-    if status == "installed" or _grid_demo_env_changed(env_path):
-        st = _systemctl("is-active", "cryptotools-grid")
-        if (st.stdout or "").strip() == "active":
-            res = _systemctl("restart", "cryptotools-grid")
-            if res.returncode != 0:
-                return False, (
-                    res.stderr or res.stdout or "restart cryptotools-grid failed"
-                ).strip()
-        _mark_grid_demo_applied()
-    return True, ""
+    """Grid is retired. Do not write a drop-in or restart the unit."""
+    return False, "grid is retired"
 
 
 def _overlay_env_file(env: dict[str, str], path: Path) -> None:

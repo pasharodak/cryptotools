@@ -98,6 +98,32 @@ def _prune_dedupe(now: float) -> None:
         del _recent_publish[k]
 
 
+def _as_utc(ts: datetime | None) -> datetime:
+    stamp = ts or datetime.now(UTC)
+    if stamp.tzinfo is None:
+        return stamp.replace(tzinfo=UTC)
+    return stamp
+
+
+def entry_recently_published(
+    *,
+    pair: str,
+    strategy_id: str,
+    side: str,
+    timestamp: datetime | None = None,
+) -> bool:
+    """True when this pair/strategy/side was already published in the current 5m bucket.
+
+    Callers use this to avoid refreshing a pair claim for a signal that will not
+    be written to the feed again.
+    """
+    ts = _as_utc(timestamp)
+    key = _entry_dedupe_key(pair, strategy_id, side, ts)
+    with _lock:
+        _prune_dedupe(ts.timestamp())
+        return key in _recent_publish
+
+
 def publish_entry_signal(
     *,
     pair: str,
@@ -111,9 +137,7 @@ def publish_entry_signal(
     timestamp: datetime | None = None,
     bot: str = "strategy",
 ) -> dict[str, Any]:
-    ts = timestamp or datetime.now(UTC)
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=UTC)
+    ts = _as_utc(timestamp)
     key = _entry_dedupe_key(pair, strategy_id, side, ts)
     with _lock:
         _prune_dedupe(ts.timestamp())

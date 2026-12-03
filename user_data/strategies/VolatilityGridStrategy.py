@@ -2,11 +2,11 @@
 """Grid bot — one order at the edge of a 1m/5m range, then the other edge.
 
 Entry sits 7.5% inside the channel. Take profit is 65% of the width from
-that edge. Stop is 20% of the width outside the channel. After price moves
-1% in favor the stop locks a fee buffer past entry. A stop drops the
-channel; a take profit waits for the opposite edge. The sideways call comes
-from the 5m channel. How many channels are tracked is max_open_trades
-(the «Боковиков» setting). Stake is stake_amount.
+that edge. The stop is a loss of 15% of stake, the same ratio as the
+strategy bot. After price moves 1% in favor the stop locks a fee buffer
+past entry. A stop drops the channel; a take profit waits for the opposite
+edge. The sideways call comes from the 5m channel. How many channels are
+tracked is max_open_trades (the «Боковиков» setting). Stake is stake_amount.
 """
 from __future__ import annotations
 
@@ -18,7 +18,12 @@ from pathlib import Path
 from pandas import DataFrame
 
 from ctengine.persistence import Trade
-from ctengine.strategy import IStrategy, informative, stoploss_from_absolute
+from ctengine.strategy import (
+    IStrategy,
+    informative,
+    stoploss_from_absolute,
+    stoploss_from_open,
+)
 
 _USER_DATA = Path(__file__).resolve().parent.parent
 if str(_USER_DATA) not in sys.path:
@@ -28,7 +33,7 @@ if str(_STRATS) not in sys.path:
     sys.path.insert(0, str(_STRATS))
 
 from ml.gate import allow_trade_entry, persist_entry_ml  # noqa: E402
-from range_edge import apply_active, mark_range, same_range, scratch_stop, side_plan  # noqa: E402
+from range_edge import apply_active, mark_range, same_range, scratch_lock, side_plan  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -47,9 +52,10 @@ GRID_SCENARIO = {
     "label": "Grid (live)",
 }
 
-# Hard ceiling. The live stop is the channel stop, which is inside this.
-# With 3x leverage, -0.20 stake is about 6.7% of price.
-_HARD_STOP = -0.20
+# Loss of 15% of stake, same ratio as the strategy bot (PROD_STRATEGY_STOPLOSS).
+# The engine treats this as leveraged PnL: at 3x the price moves 5%.
+_STAKE_STOP = -0.15
+_HARD_STOP = _STAKE_STOP
 # Fallback only. custom_roi exits at the channel take profit, which is lower.
 _HARD_ROI = {"0": 1.0}
 
@@ -337,24 +343,27 @@ class VolatilityGridStrategy(IStrategy):
         **kwargs,
     ) -> float | None:
         levels = self._levels(trade)
-        if not levels:
-            return None
-        self._remember(trade, levels)
-        stop = levels["sl_short"] if trade.is_short else levels["sl_long"]
-        if not stop or stop <= 0 or current_rate <= 0:
-            return None
-        stop = scratch_stop(
-            float(trade.open_rate or 0),
-            float(current_rate),
-            float(stop),
-            bool(trade.is_short),
-        )
-        dist = stoploss_from_absolute(
-            stop,
-            current_rate,
+        if levels:
+            self._remember(trade, levels)
+        leverage = float(trade.leverage or 1.0) or 1.0
+        dist = stoploss_from_open(
+            _STAKE_STOP,
+            float(current_profit or 0.0),
             is_short=bool(trade.is_short),
-            leverage=float(trade.leverage or 1.0),
+            leverage=leverage,
         )
+        open_rate = float(trade.open_rate or 0)
+        if open_rate > 0 and current_rate > 0:
+            locked = scratch_lock(open_rate, float(current_rate), bool(trade.is_short))
+            if locked:
+                lock_dist = stoploss_from_absolute(
+                    locked,
+                    float(current_rate),
+                    is_short=bool(trade.is_short),
+                    leverage=leverage,
+                )
+                if lock_dist and lock_dist > 0 and (not dist or lock_dist < dist):
+                    dist = lock_dist
         if not dist or dist <= 0:
             return None
         return float(dist)

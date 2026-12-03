@@ -250,6 +250,19 @@ class UserBybitExchange:
                 time.sleep(delay_s * (1.0 + 0.15 * attempt))
         return None
 
+    def recent_closed_pnls(self, symbol: str) -> list[dict[str, Any]]:
+        """Newest closed-pnl rows for symbol. Empty when the request fails."""
+        try:
+            res = self._request(
+                "GET",
+                "/v5/position/closed-pnl",
+                params={"category": "linear", "symbol": symbol, "limit": "5"},
+            )
+        except Exception:
+            return []
+        rows = res.get("list") or []
+        return [row for row in rows if isinstance(row, dict)]
+
     def fill_or_last_price(self, symbol: str, order_id: str | None) -> float:
         """Prefer order fill avgPrice; fall back to ticker lastPrice."""
         if order_id:
@@ -388,8 +401,13 @@ class UserBybitExchange:
         leverage: float = 3.0,
         stop_loss: float | None = None,
         take_profit: float | None = None,
+        take_profit_rate: float | None = None,
     ) -> dict[str, Any]:
-        """Attach / refresh position TP-SL on Bybit from stake-PnL ratios."""
+        """Attach / refresh position TP-SL on Bybit from stake-PnL ratios.
+
+        ``open_rate`` is the stop anchor (current average). ``take_profit_rate``
+        is the first fill: adds move the stop and leave the take-profit in place.
+        """
         symbol = ft_pair_to_symbol(pair)
         if open_rate <= 0:
             raise RuntimeError(f"invalid open_rate for {symbol}")
@@ -407,17 +425,68 @@ class UserBybitExchange:
             body["stopLoss"] = str(round(sl_price, 8))
         if take_profit is not None and take_profit > 0:
             move = self.stake_risk_to_price_move(take_profit, leverage)
-            tp_price = open_rate * (1 - move) if is_short else open_rate * (1 + move)
+            tp_base = open_rate
+            if take_profit_rate is not None and float(take_profit_rate) > 0:
+                tp_base = float(take_profit_rate)
+            tp_price = tp_base * (1 - move) if is_short else tp_base * (1 + move)
             body["takeProfit"] = str(round(tp_price, 8))
         if "stopLoss" not in body and "takeProfit" not in body:
             return {"ok": False, "reason": "no_sl_tp"}
-        result = self._request("POST", "/v5/position/trading-stop", body=body)
+        try:
+            result = self._request("POST", "/v5/position/trading-stop", body=body)
+        except RuntimeError as exc:
+            # Bybit returns this when the position already has these exact prices.
+            msg = str(exc).lower()
+            if "not modified" not in msg and "34040" not in msg:
+                raise
+            result = {"unchanged": True}
         return {
             "ok": True,
             "symbol": symbol,
             "stopLoss": body.get("stopLoss"),
             "takeProfit": body.get("takeProfit"),
             "result": result,
+        }
+
+    def clear_trading_stop(self, *, pair: str, is_short: bool = False) -> dict[str, Any]:
+        """Remove position take-profit and stop-loss. One-way mode uses positionIdx 0."""
+        symbol = ft_pair_to_symbol(pair)
+        body = {
+            "category": "linear",
+            "symbol": symbol,
+            "positionIdx": 0,
+            "tpslMode": "Full",
+            "stopLoss": "0",
+            "takeProfit": "0",
+        }
+        cleared = False
+        hard: RuntimeError | None = None
+        try:
+            self._request("POST", "/v5/position/trading-stop", body=body)
+            cleared = True
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if "not modified" not in msg and "34040" not in msg:
+                hard = exc
+        try:
+            result = self._request(
+                "POST",
+                "/v5/order/cancel-all",
+                body={"category": "linear", "symbol": symbol, "orderFilter": "tpslOrder"},
+            )
+            if isinstance(result, dict) and result.get("list"):
+                cleared = True
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if not any(part in msg for part in ("not exist", "not modified", "110008", "110001")):
+                hard = hard or exc
+        if hard is not None and not cleared:
+            raise hard
+        return {
+            "ok": True,
+            "symbol": symbol,
+            "side": "sell" if is_short else "buy",
+            "cleared": cleared,
         }
 
     def market_entry(
@@ -572,6 +641,171 @@ class UserBybitExchange:
             out["profit_abs"] = float(resolved["profit_abs"])
         return out
 
+    def spot_instrument(self, symbol: str) -> dict[str, Any]:
+        cached = getattr(self, "_spot_instruments", None)
+        if cached is None:
+            cached = {}
+            self._spot_instruments = cached
+        if symbol in cached:
+            return cached[symbol]
+        res = self._request(
+            "GET",
+            "/v5/market/instruments-info",
+            params={"category": "spot", "symbol": symbol},
+        )
+        items = res.get("list") or []
+        info = items[0] if items else {}
+        cached[symbol] = info
+        return info
+
+    def spot_coin_balance(self, coin: str) -> float | None:
+        """Free UNIFIED balance of one coin. None when the wallet could not be read."""
+        name = str(coin or "").upper().strip()
+        if not name:
+            return None
+        try:
+            res = self._request(
+                "GET",
+                "/v5/account/wallet-balance",
+                params={"accountType": "UNIFIED"},
+            )
+        except Exception:
+            return None
+        accounts = res.get("list") or []
+        if not accounts:
+            return None
+        for acct in accounts:
+            for row in acct.get("coin") or []:
+                if str(row.get("coin") or "").upper() != name:
+                    continue
+                try:
+                    wallet = float(row.get("walletBalance") or 0)
+                except (TypeError, ValueError):
+                    return None
+                try:
+                    locked = float(row.get("locked") or 0)
+                except (TypeError, ValueError):
+                    locked = 0.0
+                return max(0.0, wallet - locked)
+        return 0.0
+
+    def spot_last_price(self, symbol: str) -> float:
+        res = self._request(
+            "GET",
+            "/v5/market/tickers",
+            params={"category": "spot", "symbol": symbol},
+        )
+        items = res.get("list") or []
+        if not items:
+            raise RuntimeError(f"no spot ticker for {symbol}")
+        return float(items[0].get("lastPrice") or 0)
+
+    def _round_spot_amount(self, symbol: str, amount: float, *, quote: bool) -> str:
+        lot = (self.spot_instrument(symbol).get("lotSizeFilter") or {})
+        raw = lot.get("quotePrecision") if quote else (lot.get("basePrecision") or lot.get("qtyStep"))
+        step = Decimal(str(raw or "0.00000001"))
+        q = Decimal(str(max(amount, 0)))
+        if step > 0:
+            q = (q / step).to_integral_value(rounding=ROUND_DOWN) * step
+        if q <= 0:
+            return "0"
+        return format(q, "f")
+
+    def _spot_fill(self, symbol: str, order_id: str) -> tuple[float, float]:
+        oid = str(order_id or "").strip()
+        if not oid:
+            return 0.0, 0.0
+        for path in ("/v5/order/realtime", "/v5/order/history"):
+            try:
+                res = self._request(
+                    "GET",
+                    path,
+                    params={"category": "spot", "symbol": symbol, "orderId": oid},
+                )
+            except Exception:
+                continue
+            items = res.get("list") or []
+            if not items:
+                continue
+            price = float(items[0].get("avgPrice") or 0)
+            qty = float(items[0].get("cumExecQty") or 0)
+            if price > 0 or qty > 0:
+                return price, qty
+        return 0.0, 0.0
+
+    def market_spot_buy(self, *, pair: str, stake_usdt: float) -> dict[str, Any]:
+        """Market buy on Bybit spot. Qty is the USDT to spend."""
+        symbol = ft_pair_to_symbol(pair)
+        price = self.spot_last_price(symbol)
+        if price <= 0:
+            raise RuntimeError(f"invalid spot price for {symbol}")
+        qty_str = self._round_spot_amount(symbol, float(stake_usdt), quote=True)
+        if qty_str == "0":
+            raise RuntimeError(f"spot quote qty rounded to 0 for {symbol}")
+        result = self._request(
+            "POST",
+            "/v5/order/create",
+            body={
+                "category": "spot",
+                "symbol": symbol,
+                "side": "Buy",
+                "orderType": "Market",
+                "qty": qty_str,
+                "marketUnit": "quoteCoin",
+                "timeInForce": "IOC",
+            },
+        )
+        order_id = result.get("orderId")
+        fill, base_qty = self._spot_fill(symbol, str(order_id or ""))
+        if fill <= 0:
+            fill = price
+        if base_qty <= 0 and fill > 0:
+            base_qty = float(stake_usdt) / fill
+        return {
+            "symbol": symbol,
+            "pair": pair,
+            "order_id": order_id,
+            "price": fill,
+            "qty": base_qty,
+            "stake_usdt": float(stake_usdt),
+        }
+
+    def market_spot_sell(self, *, pair: str, qty: float) -> dict[str, Any]:
+        symbol = ft_pair_to_symbol(pair)
+        base = str(pair).split("/")[0].split(":")[0]
+        # The stored amount includes coins the buy fee already took. Selling that
+        # size is rejected; the rejection is not a fill, so clip to the wallet.
+        from trading.spot_bot import sell_qty
+
+        balance = self.spot_coin_balance(base)
+        qty_str = self._round_spot_amount(symbol, sell_qty(float(qty), balance), quote=False)
+        if qty_str == "0":
+            return {"closed": False, "reason": "no_balance", "balance": balance}
+        result = self._request(
+            "POST",
+            "/v5/order/create",
+            body={
+                "category": "spot",
+                "symbol": symbol,
+                "side": "Sell",
+                "orderType": "Market",
+                "qty": qty_str,
+                "marketUnit": "baseCoin",
+                "timeInForce": "IOC",
+            },
+        )
+        order_id = result.get("orderId")
+        fill, _filled = self._spot_fill(symbol, str(order_id or ""))
+        if fill <= 0:
+            fill = self.spot_last_price(symbol)
+        return {
+            "closed": True,
+            "symbol": symbol,
+            "order_id": order_id,
+            "price": fill,
+            "qty": qty_str,
+        }
+
 
 def fetch_public_klines(symbol: str, *, interval: str = "5", limit: int = 250) -> list[list[Any]]:
     qs = urllib.parse.urlencode(
@@ -586,6 +820,31 @@ def fetch_public_klines(symbol: str, *, interval: str = "5", limit: int = 250) -
     # Bybit returns newest first — reverse to oldest-first OHLCV
     rows.reverse()
     return rows
+
+
+def binance_rest_klines_to_rows(raw: list[Any]) -> list[list[Any]]:
+    """Binance kline arrays to the Bybit-shaped rows ``klines_to_df`` expects."""
+    out: list[list[Any]] = []
+    for row in raw:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            continue
+        out.append([int(row[0]), row[1], row[2], row[3], row[4], row[5], 0])
+    out.sort(key=lambda item: int(item[0]))
+    return out
+
+
+def fetch_binance_public_klines(
+    symbol: str, *, interval: str = "5m", limit: int = 250
+) -> list[list[Any]]:
+    qs = urllib.parse.urlencode(
+        {"symbol": symbol, "interval": interval, "limit": str(limit)}
+    )
+    data = _read_json_url(f"{BINANCE_FAPI}/fapi/v1/klines?{qs}")
+    if isinstance(data, dict):
+        raise RuntimeError(str(data.get("msg") or "binance kline"))
+    if not isinstance(data, list):
+        raise RuntimeError("binance kline")
+    return binance_rest_klines_to_rows(data)
 
 
 _KLINE_TF_MS = {"1": 60_000, "5": 300_000, "15": 900_000, "60": 3_600_000}
@@ -610,9 +869,14 @@ def _kline_point(ts: int, o: Any, h: Any, l: Any, c: Any, v: Any) -> dict[str, A
 
 
 def _bybit_klines_range(
-    symbol: str, interval: str, start_ms: int, end_ms: int, tf_ms: int
+    symbol: str,
+    interval: str,
+    start_ms: int,
+    end_ms: int,
+    tf_ms: int,
+    category: str = "linear",
 ) -> list[dict[str, Any]]:
-    """Public linear klines, oldest first. Windows stay under the 1000-bar page."""
+    """Public Bybit klines, oldest first. Windows stay under the 1000-bar page."""
     out: dict[int, dict[str, Any]] = {}
     cursor = int(start_ms)
     end_ms = int(end_ms)
@@ -623,7 +887,7 @@ def _bybit_klines_range(
         window_end = min(end_ms, cursor + page_span - tf_ms)
         qs = urllib.parse.urlencode(
             {
-                "category": "linear",
+                "category": "spot" if category == "spot" else "linear",
                 "symbol": symbol,
                 "interval": interval,
                 "start": str(cursor),
@@ -700,9 +964,9 @@ def _binance_klines_range(
 
 
 def fetch_klines_range(
-    pair: str, *, interval: str = "5", start_ms: int, end_ms: int
+    pair: str, *, interval: str = "5", start_ms: int, end_ms: int, category: str = "linear"
 ) -> list[dict[str, Any]]:
-    """OHLCV for a time window. Bybit public klines, Binance USD-M if Bybit is empty."""
+    """OHLCV for a time window. Bybit public klines, Binance USD-M if Bybit linear is empty."""
     interval = str(interval or "5")
     tf_ms = _KLINE_TF_MS.get(interval)
     if tf_ms is None:
@@ -712,15 +976,26 @@ def fetch_klines_range(
     end_ms = int(end_ms)
     if end_ms < start_ms:
         raise ValueError("bad range")
+    cat = "spot" if str(category or "").lower() == "spot" else "linear"
     errors: list[str] = []
-    for name, fn in (("bybit", _bybit_klines_range), ("binance", _binance_klines_range)):
-        try:
-            rows = fn(symbol, interval, start_ms, end_ms, tf_ms)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"{name}: {exc}")
-            continue
-        if rows:
-            return rows
+    try:
+        rows = _bybit_klines_range(symbol, interval, start_ms, end_ms, tf_ms, cat)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"bybit: {exc}")
+        rows = []
+    if rows:
+        return rows
+    if cat == "spot":
+        if errors:
+            raise RuntimeError("; ".join(errors)[:300])
+        return []
+    try:
+        rows = _binance_klines_range(symbol, interval, start_ms, end_ms, tf_ms)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"binance: {exc}")
+        rows = []
+    if rows:
+        return rows
     if errors:
         raise RuntimeError("; ".join(errors)[:300])
     return []
@@ -1047,6 +1322,49 @@ class UserBinanceExchange:
         lev = max(float(leverage or 1.0), 1.0)
         return abs(float(ratio)) / lev
 
+    def _cancel_close_position_stops(self, symbol: str) -> int:
+        """Drop close-position SL/TP so a new average can replace them. Returns how many were cancelled."""
+        try:
+            orders = self._request("GET", "/fapi/v1/openOrders", params={"symbol": symbol})
+        except Exception:
+            return 0
+        if not isinstance(orders, list):
+            return 0
+        cancelled = 0
+        for order in orders:
+            typ = str(order.get("type") or "").upper()
+            if typ not in ("STOP", "STOP_MARKET", "TAKE_PROFIT", "TAKE_PROFIT_MARKET"):
+                continue
+            close_pos = str(order.get("closePosition")).lower() in ("true", "1")
+            reduce_only = str(order.get("reduceOnly")).lower() in ("true", "1")
+            if not close_pos and not reduce_only:
+                continue
+            oid = order.get("orderId")
+            if not oid:
+                continue
+            try:
+                self._request(
+                    "DELETE",
+                    "/fapi/v1/order",
+                    params={"symbol": symbol, "orderId": oid},
+                )
+                cancelled += 1
+            except Exception:
+                continue
+        return cancelled
+
+    def clear_trading_stop(self, *, pair: str, is_short: bool = False) -> dict[str, Any]:
+        """Cancel reduce-only take-profit and stop-loss orders on this position."""
+        symbol = ft_pair_to_symbol(pair)
+        cancelled = self._cancel_close_position_stops(symbol)
+        return {
+            "ok": True,
+            "symbol": symbol,
+            "side": "sell" if is_short else "buy",
+            "cleared": cancelled > 0,
+            "cancelled": cancelled,
+        }
+
     def set_trading_stop(
         self,
         *,
@@ -1056,11 +1374,22 @@ class UserBinanceExchange:
         leverage: float = 3.0,
         stop_loss: float | None = None,
         take_profit: float | None = None,
+        take_profit_rate: float | None = None,
     ) -> dict[str, Any]:
-        """Attach TP/SL via Binance algo orders (best-effort)."""
+        """Attach TP/SL via Binance algo orders (best-effort).
+
+        Stop uses ``open_rate`` (current average). Take-profit uses
+        ``take_profit_rate`` when set, so adds do not move the first-entry target.
+        """
         symbol = ft_pair_to_symbol(pair)
         if open_rate <= 0:
             raise RuntimeError(f"invalid open_rate for {symbol}")
+        if (stop_loss is not None and stop_loss < 0) or (
+            take_profit is not None and take_profit > 0
+        ):
+            # A previous average left its close-position stop at the old price.
+            # Cancel it before placing the stop for the new average.
+            self._cancel_close_position_stops(symbol)
         placed: dict[str, Any] = {"ok": True, "symbol": symbol}
         side = "BUY" if is_short else "SELL"  # close side
         if stop_loss is not None and stop_loss < 0:
@@ -1084,7 +1413,10 @@ class UserBinanceExchange:
                 placed["stopLoss_error"] = str(exc)
         if take_profit is not None and take_profit > 0:
             move = self.stake_risk_to_price_move(take_profit, leverage)
-            tp_price = open_rate * (1 - move) if is_short else open_rate * (1 + move)
+            tp_base = open_rate
+            if take_profit_rate is not None and float(take_profit_rate) > 0:
+                tp_base = float(take_profit_rate)
+            tp_price = tp_base * (1 - move) if is_short else tp_base * (1 + move)
             try:
                 self._request(
                     "POST",

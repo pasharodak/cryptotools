@@ -528,6 +528,7 @@ def archive_trade_in_db(
     profit_abs: float | None = None,
     exit_reason: str = "reconcile",
     close_date: str | None = None,
+    tenant_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Close an open trade in sqlite without deleting it — keeps history for the UI.
@@ -604,6 +605,7 @@ def archive_trade_in_db(
                 None,
                 str(row["pair"]),
                 "sell" if bool(row["is_short"]) else "buy",
+                tenant_id=tenant_id,
                 force=True,
             )
         except Exception:  # noqa: BLE001

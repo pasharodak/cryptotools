@@ -48,14 +48,22 @@ def apply(user_id: str, bot: str, desired_on: bool) -> tuple[bool, str]:
     return disable(user_id, bot)
 
 
+# Processes removed from production. systemd units are masked; this refuses
+# the control-plane path that used to start them on key-save or a toggle.
+RETIRED_PROCESS_BOTS = frozenset({"grid", "finder"})
+
+
 def enable(user_id: str, bot: str) -> tuple[bool, str]:
     import control.bot_reconcile as br
 
-    if bot == "grid" and user_id == "admin":
-        ok, err = br.prepare_admin_grid_demo()
-        if not ok:
-            br.cp.update_observed(user_id, bot, process_up=False, last_error=err)
-            return False, err
+    if bot in RETIRED_PROCESS_BOTS:
+        br.user_trading.save_trading_flags(user_id, {bot: False})
+        try:
+            br.cp.set_desired(user_id, bot, False, updated_by="retired", enqueue=False)
+        except Exception:
+            pass
+        br.cp.update_observed(user_id, bot, process_up=False, trading_state="stopped", last_error="retired")
+        return False, "grid and finder are retired"
     br.user_trading.save_trading_flags(user_id, {bot: True})
     ok, err = br.ensure_process(user_id, bot)
     if not ok:

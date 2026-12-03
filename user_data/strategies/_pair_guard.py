@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -37,6 +38,35 @@ def claim_entry(bot: str, pair: str, side: str) -> bool:
         return False
 
 
+def account_tenant_id() -> str:
+    """Account whose trade DBs this process may use to block entries.
+
+    Shared admin units have no tenant path. A tenant bot's ``CT_ENABLED_STRATEGIES``
+    points at ``user_data/tenants/{id}/``.
+    """
+    env = (os.environ.get("CT_ENABLED_STRATEGIES") or "").replace("\\", "/")
+    marker = "user_data/tenants/"
+    if marker in env:
+        tid = env.split(marker, 1)[1].split("/")[0].strip()
+        if tid:
+            return tid
+    return "admin"
+
+
+def release_entry(bot: str, pair: str, side: str) -> None:
+    """Drop the admin claim taken by ``claim_entry`` when the signal is not sent."""
+    try:
+        _ensure_scripts_path()
+        from trading.pair_entry_guard import release_pair  # noqa: WPS433
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("pair_entry_guard release unavailable (%s)", exc)
+        return
+    try:
+        release_pair(bot, pair, side, tenant_id="admin")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("pair_entry_guard release failed (%s)", exc)
+
+
 def pair_open_elsewhere(bot: str, pair: str) -> bool:
     """True when another bot already has this pair open. Search should skip it until that trade closes."""
     if not pair:
@@ -48,7 +78,7 @@ def pair_open_elsewhere(bot: str, pair: str) -> bool:
         logger.warning("pair open-elsewhere check unavailable: %s", exc)
         return False
     try:
-        return pair in pairs_blocked_for(bot)
+        return pair in pairs_blocked_for(bot, tenant_id=account_tenant_id())
     except Exception as exc:  # noqa: BLE001
         logger.warning("pair open-elsewhere failed: %s", exc)
         return False

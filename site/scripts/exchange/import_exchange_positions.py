@@ -150,6 +150,7 @@ def _insert_open(
     strategy_id: str,
     stop_loss_ratio: float | None = None,
     open_date: str | None = None,
+    position_origin: str = "external",
 ) -> int:
     now = open_date or datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
     sl_price = None
@@ -199,8 +200,21 @@ def _insert_open(
             1 if is_short else 0,
         ),
     )
+    trade_id = int(cur.lastrowid)
+    origin = "bot" if str(position_origin or "").strip().lower() == "bot" else "external"
+    try:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO trade_custom_data
+                (ft_trade_id, cd_key, cd_type, cd_value, created_at, updated_at)
+            VALUES (?, 'position_origin', 'str', ?, ?, NULL)
+            """,
+            (trade_id, origin, now),
+        )
+    except sqlite3.OperationalError:
+        pass
     conn.commit()
-    return int(cur.lastrowid)
+    return trade_id
 
 
 def import_positions(
@@ -208,6 +222,7 @@ def import_positions(
     *,
     strategy_by_pair: dict[str, str] | None = None,
     dry_run: bool = False,
+    bot_pairs: set[str] | None = None,
 ) -> dict[str, Any]:
     ex = _load_exchange(user_id)
     db = _db_path(user_id)
@@ -223,6 +238,7 @@ def import_positions(
             raise RuntimeError(f"db missing: {db}")
 
     strategy_by_pair = dict(strategy_by_pair or {})
+    bot_symbols = {ft_pair_to_symbol(p) for p in (bot_pairs or set()) if p}
     imported: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
 
@@ -252,14 +268,22 @@ def import_positions(
 
             stake = im if im > 0 else (size * avg / max(lev, 1))
             sid = strategy_by_pair.get(pair) or _last_feed_strategy(pair) or "ImportedPosition"
-            tag = trade_exit_monitor.base_enter_tag(sid)
-            sl, _tp = trade_exit_monitor.risk_thresholds(
-                user_id,
-                tag,
-                tenant_dir=_tenant_dir,
-                load_json=_load_json,
-                load_user_config=_load_user_config,
-            )
+            # A fill the executor just placed can miss the DB write. Only that
+            # pair keeps TP/SL. Everything else was already on the exchange.
+            from_bot = symbol in bot_symbols
+            if from_bot:
+                tag = trade_exit_monitor.base_enter_tag(sid)
+                sl, _tp = trade_exit_monitor.risk_thresholds(
+                    user_id,
+                    tag,
+                    tenant_dir=_tenant_dir,
+                    load_json=_load_json,
+                    load_user_config=_load_user_config,
+                )
+                origin = "bot"
+            else:
+                sl = None
+                origin = "external"
             created = pos.get("createdTime")
             open_date = None
             if created:
@@ -294,6 +318,7 @@ def import_positions(
                 strategy_id=sid,
                 stop_loss_ratio=sl,
                 open_date=open_date,
+                position_origin=origin,
             )
             imported.append({**row, "trade_id": trade_id})
             existing.add(key)

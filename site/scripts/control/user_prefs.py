@@ -20,6 +20,7 @@ from typing import Any
 
 import control.control_plane as cp
 import tenants.tenant_manager as tm
+import trading.risk_budget as risk_budget
 
 log = logging.getLogger("user_prefs")
 
@@ -36,8 +37,11 @@ KEY_DUAL_HEDGE = "dual_hedge"
 KEY_TRADE_ON = "trade_on"  # all | bybit | binance — legacy single value
 KEY_TRADE_ON_MAIN = "trade_on_main"  # Strategies panel
 KEY_TRADE_ON_TEST = "trade_on_test"  # Test strategies panel
+KEY_KOLY = "koly_settings"  # «Торговля на колах» — login-scoped, not a systemd bot
+KEY_SPOT = "spot_strategy_settings"  # same strategies, Bybit spot, login-scoped
 # Shared Strategy stack (admin): desired StaticPairList — source of truth vs scanners.
 KEY_STRATEGY_WL = "strategy_pair_whitelist"
+KEY_STRATEGY_BL = "strategy_pair_blacklist"
 KEY_STRATEGY_SCAN_POLICY = "strategy_scan_policy"
 
 DEFAULT_PLACEMENT: dict[str, Any] = {
@@ -62,6 +66,11 @@ DEFAULT_TEST_SETTINGS: dict[str, Any] = {
     "time_close_loss_enabled": False,
     "time_close_loss_minutes": 60,
     "time_close_loss_tp": 0.013,
+    "scale_in_enabled": risk_budget.DEFAULT_SCALE_IN["enabled"],
+    "scale_in_loss": risk_budget.DEFAULT_SCALE_IN["loss"],
+    "scale_in_repeats": risk_budget.DEFAULT_SCALE_IN["repeats"],
+    "balance_cap_enabled": risk_budget.DEFAULT_BALANCE_CAP["enabled"],
+    "balance_cap_amount": risk_budget.DEFAULT_BALANCE_CAP["amount"],
 }
 
 DEFAULT_STRATEGY_SCAN_POLICY: dict[str, Any] = {
@@ -85,6 +94,23 @@ def settings_owner_id(user: dict[str, Any] | None = None) -> str:
     if tm.is_admin(user) and not tm.is_impersonating(user):
         return "admin"
     return str(user.get("id") or "admin")
+
+
+def settings_user_id(user_id: str) -> str:
+    """Login id that owns UI prefs.
+
+    The panel writes limits, test settings and enabled strategies on the login.
+    Demo and Binance contexts (``{user}__demo``, ``{user}__binance``) must read
+    that same row, not a stale copy created the first time the context was seen.
+    """
+    uid = str(user_id or "").strip()
+    if not uid:
+        return uid
+    try:
+        parent = tm.parent_user_id_of_context(uid)
+    except Exception:
+        return uid
+    return str(parent or uid)
 
 
 def tenant_dir_for(user_id: str, *, base: Path | None = None) -> Path:
@@ -164,6 +190,7 @@ def default_placement() -> dict[str, Any]:
 
 
 def load_placement(user_id: str, *, base: Path | None = None) -> dict[str, Any]:
+    user_id = settings_user_id(user_id)
     raw = get_or_migrate(
         user_id,
         KEY_PLACEMENT,
@@ -216,6 +243,7 @@ def save_placement(
 
 
 def load_enabled_payload(user_id: str, *, base: Path | None = None) -> dict[str, Any]:
+    user_id = settings_user_id(user_id)
     raw = get_or_migrate(
         user_id,
         KEY_ENABLED,
@@ -235,6 +263,7 @@ def save_enabled_payload(
 
 
 def load_bot_limits_payload(user_id: str, *, base: Path | None = None) -> dict[str, Any]:
+    user_id = settings_user_id(user_id)
     raw = get_or_migrate(
         user_id,
         KEY_BOT_LIMITS,
@@ -252,6 +281,7 @@ def save_bot_limits_payload(
 
 
 def load_test_settings(user_id: str, *, base: Path | None = None) -> dict[str, Any]:
+    user_id = settings_user_id(user_id)
     raw = get_or_migrate(
         user_id,
         KEY_TEST_SETTINGS,
@@ -275,6 +305,7 @@ def save_test_settings(
 
 
 def load_max_per_strategy(user_id: str, *, base: Path | None = None) -> dict[str, Any]:
+    user_id = settings_user_id(user_id)
     raw = get_or_migrate(
         user_id,
         KEY_MAX_PER,
@@ -448,6 +479,7 @@ def save_trade_on_panels(
 
 
 def load_dual_hedge(user_id: str, *, base: Path | None = None) -> dict[str, Any]:
+    user_id = settings_user_id(user_id)
     raw = get_or_migrate(
         user_id,
         KEY_DUAL_HEDGE,
@@ -558,6 +590,53 @@ def _seed_strategy_whitelist_from_files(root: Path) -> list[str]:
     return max(candidates, key=len)
 
 
+def load_strategy_blacklist(*, base: Path | None = None) -> list[str]:
+    """Pairs set aside in the strategy UI. Trading does not read this list."""
+    raw = cp.get_user_setting("admin", KEY_STRATEGY_BL, None)
+    if isinstance(raw, dict) and "pairs" in raw:
+        return _normalize_pairs(raw.get("pairs"))
+    return []
+
+
+def save_strategy_blacklist(
+    pairs: list[str], *, base: Path | None = None
+) -> list[str]:
+    root = Path(base) if base is not None else Path(tm.BASE)
+    cleaned = _normalize_pairs(pairs)
+    put(
+        "admin",
+        KEY_STRATEGY_BL,
+        {"pairs": cleaned},
+        json_name="strategy_pair_blacklist.json",
+        base=root,
+    )
+    return cleaned
+
+
+def load_user_strategy_blacklist(user_id: str, *, base: Path | None = None) -> list[str]:
+    """Pairs one login does not trade. The shared whitelist stays as it is."""
+    user_id = settings_user_id(user_id)
+    raw = cp.get_user_setting(user_id, KEY_STRATEGY_BL, None)
+    if isinstance(raw, dict) and "pairs" in raw:
+        return _normalize_pairs(raw.get("pairs"))
+    return []
+
+
+def save_user_strategy_blacklist(
+    user_id: str, pairs: list[str], *, base: Path | None = None
+) -> list[str]:
+    user_id = settings_user_id(user_id)
+    cleaned = _normalize_pairs(pairs)
+    put(
+        user_id,
+        KEY_STRATEGY_BL,
+        {"pairs": cleaned},
+        json_name="strategy_pair_blacklist.json",
+        base=base,
+    )
+    return cleaned
+
+
 def load_strategy_whitelist(*, base: Path | None = None) -> dict[str, Any]:
     """Desired Strategy whitelist (shared stack) — DB is source of truth."""
     root = Path(base) if base is not None else Path(tm.BASE)
@@ -638,6 +717,56 @@ def union_enabled_strategy_ids(
         _UNION_CACHE["ids"] = list(result)
         _UNION_CACHE["ts"] = now
     return result
+
+
+def load_spot_settings(user_id: str, *, base: Path | None = None) -> dict[str, Any]:
+    """Spot copy of the strategy book. Off until a login turns it on."""
+    import trading.spot_bot as spot_bot
+
+    user_id = settings_user_id(user_id)
+    raw = get_or_migrate(
+        user_id,
+        KEY_SPOT,
+        json_name="spot_strategy_settings.json",
+        default=spot_bot.default_settings(),
+        base=base,
+    )
+    return spot_bot.normalize_settings(raw)
+
+
+def save_spot_settings(
+    user_id: str, payload: dict[str, Any], *, base: Path | None = None
+) -> dict[str, Any]:
+    import trading.spot_bot as spot_bot
+
+    user_id = settings_user_id(user_id)
+    cleaned = spot_bot.normalize_settings(payload)
+    return put(user_id, KEY_SPOT, cleaned, json_name="spot_strategy_settings.json", base=base)
+
+
+def load_koly_settings(user_id: str, *, base: Path | None = None) -> dict[str, Any]:
+    """Short-the-pump bot. Defaults stay off until the user turns it on."""
+    import trading.koly_bot as koly_bot
+
+    user_id = settings_user_id(user_id)
+    raw = get_or_migrate(
+        user_id,
+        KEY_KOLY,
+        json_name="koly_settings.json",
+        default=koly_bot.default_settings(),
+        base=base,
+    )
+    return koly_bot.normalize_settings(raw)
+
+
+def save_koly_settings(
+    user_id: str, payload: dict[str, Any], *, base: Path | None = None
+) -> dict[str, Any]:
+    import trading.koly_bot as koly_bot
+
+    user_id = settings_user_id(user_id)
+    cleaned = koly_bot.normalize_settings(payload)
+    return put(user_id, KEY_KOLY, cleaned, json_name="koly_settings.json", base=base)
 
 
 def seed_new_user_prefs(user_id: str, *, base: Path | None = None) -> None:
